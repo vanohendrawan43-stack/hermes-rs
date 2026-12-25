@@ -57,3 +57,29 @@ uuid.workspace = true
 assert_cmd.workspace = true
 tempfile.workspace = true
 wiremock.workspace = true
+
+[package.metadata.wix]
+upgrade-guid = "C6D4F7B2-3E8A-4D59-9C1B-7A2E8F4D6B10"
+path-guid = "1A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D"
+license = false
+eula = false
+wxs = "../../packaging/windows/main.wxs"
+
+[package.metadata.deb]
+name = "hermes-rs"
+maintainer = "NousResearch / Hermes-RS Contributors <maintainers@nousresearch.com>"
+copyright = "2026, NousResearch / Hermes-RS Contributors"
+section = "utils"
+priority = "optional"
+depends = "$auto"
+extended-description = """\
+Hermes-RS is a native Rust 1:1 port and v2 extension suite of NousResearch/hermes-agent,
+including interactive TUI, embedded Web Dashboard, MCP client, WASM plugin sandbox,
+multi-platform gateway daemon, and offline voice pipeline."""
+assets = [
+    ["target/release/hermes", "usr/bin/hermes", "755"],
+    ["target/release/hermes-acp", "usr/bin/hermes-acp", "755"],
+    ["packaging/deb/hermes-gateway.service", "usr/lib/systemd/user/hermes-gateway.service", "644"],
+    ["packaging/deb/config.yaml.example", "usr/share/doc/hermes-rs/config.yaml.example", "644"],
+]
+maintainer-scripts = "../../packaging/deb"

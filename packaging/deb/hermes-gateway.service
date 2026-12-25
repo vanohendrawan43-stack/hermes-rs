@@ -1,0 +1,15 @@
+[Unit]
+Description=Hermes-RS Multi-Platform AI Gateway Daemon
+Documentation=https://github.com/NousResearch/hermes-rs
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/hermes gateway run
+Restart=on-failure
+RestartSec=5
+Environment=RUST_LOG=info
+
+[Install]
+WantedBy=default.target

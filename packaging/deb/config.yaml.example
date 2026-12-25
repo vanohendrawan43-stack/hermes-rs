@@ -1,0 +1,22 @@
+# Hermes-RS Example Configuration (v61 + optional v2 extensions)
+# Copy to ~/.hermes/config.yaml and set API keys in ~/.hermes/.env (chmod 600).
+_config_version: 61
+
+model:
+  provider: openrouter
+  default: anthropic/claude-sonnet-4-5
+
+# Optional v2 extensions (all disabled by default):
+# extensions:
+#   budget:
+#     enabled: true
+#     daily_limit_usd: 5.0
+#   router:
+#     enabled: true
+#   semantic:
+#     enabled: true
+#     provider: local_hash
+#   wasm:
+#     enabled: false
+#   voice:
+#     enabled: false
