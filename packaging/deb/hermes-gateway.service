@@ -1,6 +1,6 @@
 [Unit]
 Description=Hermes-RS Multi-Platform AI Gateway Daemon
-Documentation=https://github.com/NousResearch/hermes-rs
+Documentation=https://github.com/vanohendrawan43-stack/hermes-rs
 After=network-online.target
 Wants=network-online.target
 

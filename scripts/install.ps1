@@ -10,7 +10,7 @@
 param(
     [switch]$FromLocal,
     [string]$Version = "latest",
-    [string]$Repo = "NousResearch/hermes-rs",
+    [string]$Repo = "vanohendrawan43-stack/hermes-rs",
     [string]$InstallDir = "",
     [string]$HomeDir = "",
     [switch]$InstallService,

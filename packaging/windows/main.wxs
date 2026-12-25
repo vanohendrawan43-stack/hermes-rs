@@ -30,8 +30,8 @@
 
     <MediaTemplate EmbedCab="yes" />
 
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/NousResearch/hermes-rs" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/NousResearch/hermes-rs/issues" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/vanohendrawan43-stack/hermes-rs" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/vanohendrawan43-stack/hermes-rs/issues" />
 
     <Directory Id="TARGETDIR" Name="SourceDir">
       <Directory Id="ProgramFiles64Folder" Name="PFiles">

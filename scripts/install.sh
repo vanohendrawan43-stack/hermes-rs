@@ -8,7 +8,7 @@ set -euo pipefail
 
 FROM_LOCAL=0
 VERSION="latest"
-REPO="NousResearch/hermes-rs"
+REPO="vanohendrawan43-stack/hermes-rs"
 PREFIX=""
 HERMES_HOME="${HERMES_HOME:-$HOME/.hermes}"
 INSTALL_SERVICE=0
@@ -23,7 +23,7 @@ Usage: install.sh [OPTIONS]
 Options:
   --from-local          Copy release binaries from ./target/release instead of downloading
   --version <tag>       Release tag to install (default: latest)
-  --repo <owner/name>   GitHub repository (default: NousResearch/hermes-rs)
+  --repo <owner/name>   GitHub repository (default: vanohendrawan43-stack/hermes-rs)
   --prefix <dir>        Binary install dir (default: /usr/local/bin if root, else ~/.local/bin)
   --home <dir>          Hermes data/config dir (default: ~/.hermes)
   --install-service     Run `hermes service install` and enable systemd linger on Linux
