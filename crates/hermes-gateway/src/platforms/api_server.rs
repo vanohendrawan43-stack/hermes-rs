@@ -1,0 +1,849 @@
+//! OpenAI-compatible HTTP API server (`:8642`) mirrored 1:1 from
+//! `./reference/hermes-agent/gateway/platforms/api_server.py`.
+//!
+//! Endpoints:
+//! - `GET /health`, `GET /health/detailed`
+//! - `GET /v1/models`, `GET /v1/capabilities`
+//! - `POST /v1/chat/completions` (non-streaming JSON & streaming SSE) — executes real `AIAgent`
+//! - `POST /v1/responses` — executes real `AIAgent`
+//! - `POST /v1/runs`, `GET /v1/runs/{run_id}`, `GET /v1/runs/{run_id}/events` (SSE),
+//!   `POST /v1/runs/{run_id}/steer`, `POST /v1/runs/{run_id}/stop`
+//! - `GET /api/sessions`, `POST /api/sessions`, `GET /api/sessions/{id}`, `DELETE /api/sessions/{id}`
+//! - Supports `Authorization: Bearer <api_key>`, `X-Hermes-Session-Id`, `X-Hermes-Session-Key`,
+//!   and `/p/<profile>/...` profile multiplexing.
+
+use std::collections::{BTreeMap, HashSet};
+use std::net::SocketAddr;
+use std::sync::Arc;
+
+use hermes_core::agent::AIAgent;
+use hermes_core::interrupt::InterruptController;
+use hermes_dashboard::{DashboardState, handle_dashboard_http};
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use tokio::net::TcpListener;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+use crate::GatewayAgentFactory;
+use crate::platforms::{
+    HttpRequest, constant_time_eq, read_http_request, write_http_response, write_sse_response,
+};
+
+pub const DEFAULT_API_SERVER_PORT: u16 = 8642;
+pub const MAX_API_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+struct ApiSession {
+    session_id: String,
+    session_key: Option<String>,
+    model: String,
+    agent: Arc<AsyncMutex<AIAgent>>,
+    interrupts: Arc<InterruptController>,
+    created_at: String,
+}
+
+#[derive(Debug, Clone)]
+struct RunRecord {
+    run_id: String,
+    session_id: String,
+    status: String,
+    output_text: String,
+    api_calls: usize,
+    tool_iterations: usize,
+    events: Vec<Value>,
+}
+
+pub struct ApiServerConfig {
+    pub api_key: Option<String>,
+    pub default_model: String,
+    pub served_profiles: HashSet<String>,
+    pub dashboard: Option<Arc<DashboardState>>,
+}
+
+impl Default for ApiServerConfig {
+    fn default() -> Self {
+        let mut profiles = HashSet::new();
+        profiles.insert("default".to_string());
+        Self {
+            api_key: None,
+            default_model: "hermes-agent".to_string(),
+            served_profiles: profiles,
+            dashboard: None,
+        }
+    }
+}
+
+pub struct ApiServerState {
+    config: ApiServerConfig,
+    factory: GatewayAgentFactory,
+    sessions: Mutex<BTreeMap<String, ApiSession>>,
+    runs: Mutex<BTreeMap<String, RunRecord>>,
+}
+
+type SessionHandles = (Arc<AsyncMutex<AIAgent>>, Arc<InterruptController>, String);
+
+impl ApiServerState {
+    pub fn new(config: ApiServerConfig, factory: GatewayAgentFactory) -> Self {
+        Self {
+            config,
+            factory,
+            sessions: Mutex::new(BTreeMap::new()),
+            runs: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn get_or_create_session(
+        &self,
+        session_id: &str,
+        session_key: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<SessionHandles, String> {
+        if let Some(existing) = self.sessions.lock().get(session_id) {
+            return Ok((
+                Arc::clone(&existing.agent),
+                Arc::clone(&existing.interrupts),
+                existing.model.clone(),
+            ));
+        }
+        let agent = (self.factory)(session_id, model)?;
+        let actual_model = agent.config.model.clone();
+        let interrupts = Arc::clone(&agent.interrupts);
+        let agent_arc = Arc::new(AsyncMutex::new(agent));
+        self.sessions.lock().insert(
+            session_id.to_string(),
+            ApiSession {
+                session_id: session_id.to_string(),
+                session_key: session_key.map(str::to_string),
+                model: actual_model.clone(),
+                agent: Arc::clone(&agent_arc),
+                interrupts: Arc::clone(&interrupts),
+                created_at: chrono::Utc::now().to_rfc3339(),
+            },
+        );
+        Ok((agent_arc, interrupts, actual_model))
+    }
+
+    fn extract_prompt(body: &Value) -> String {
+        if let Some(messages) = body.get("messages").and_then(Value::as_array) {
+            for m in messages.iter().rev() {
+                if m.get("role").and_then(Value::as_str) == Some("user") {
+                    if let Some(s) = m.get("content").and_then(Value::as_str) {
+                        return s.to_string();
+                    }
+                    if let Some(parts) = m.get("content").and_then(Value::as_array) {
+                        let joined: Vec<&str> = parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(Value::as_str))
+                            .collect();
+                        if !joined.is_empty() {
+                            return joined.join("\n");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(input) = body.get("input").and_then(Value::as_str) {
+            return input.to_string();
+        }
+        if let Some(prompt) = body.get("prompt").and_then(Value::as_str) {
+            return prompt.to_string();
+        }
+        String::new()
+    }
+}
+
+/// Running OpenAI-compatible `APIServerAdapter` handle.
+pub struct ApiServerHandle {
+    pub addr: SocketAddr,
+    pub state: Arc<ApiServerState>,
+    cancel: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl ApiServerHandle {
+    pub async fn start(
+        bind_addr: &str,
+        config: ApiServerConfig,
+        factory: GatewayAgentFactory,
+    ) -> Result<Self, String> {
+        let listener = TcpListener::bind(bind_addr)
+            .await
+            .map_err(|e| format!("failed to bind api_server on '{bind_addr}': {e}"))?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let state = Arc::new(ApiServerState::new(config, factory));
+        let cancel = CancellationToken::new();
+        let cancel_loop = cancel.clone();
+        let state_loop = Arc::clone(&state);
+
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel_loop.cancelled() => break,
+                    res = listener.accept() => {
+                        let Ok((mut stream, _)) = res else { break; };
+                        let st = Arc::clone(&state_loop);
+                        tokio::spawn(async move {
+                            let req = match read_http_request(&mut stream, MAX_API_BODY_BYTES).await {
+                                Ok(r) => r,
+                                Err(e) if e == "payload_too_large" => {
+                                    let _ = write_http_response(&mut stream, 413, "application/json", &[], b"{\"error\":\"payload too large\"}").await;
+                                    return;
+                                }
+                                Err(_) => return,
+                            };
+                            handle_api_request(&mut stream, &st, &req).await;
+                        });
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            addr,
+            state,
+            cancel,
+            task,
+        })
+    }
+
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn shutdown(self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
+async fn handle_api_request(
+    stream: &mut tokio::net::TcpStream,
+    state: &ApiServerState,
+    req: &HttpRequest,
+) {
+    // Resolve optional `/p/<profile>/...` prefix (fail closed with 404 for unserved profiles).
+    let path = if let Some(rest) = req.path.strip_prefix("/p/") {
+        if let Some((profile, tail)) = rest.split_once('/') {
+            if !state.config.served_profiles.contains(profile) {
+                let body =
+                    json!({ "error": format!("profile '{profile}' not served") }).to_string();
+                let _ = write_http_response(stream, 404, "application/json", &[], body.as_bytes())
+                    .await;
+                return;
+            }
+            format!("/{tail}")
+        } else {
+            req.path.clone()
+        }
+    } else {
+        req.path.clone()
+    };
+
+    // Unauthenticated health endpoints & embedded dashboard HTML shell.
+    if req.method == "GET" && (path == "/health" || path == "/health/detailed") {
+        let payload = json!({
+            "status": "ok",
+            "version": env!("CARGO_PKG_VERSION"),
+            "sessions": state.sessions.lock().len(),
+            "runs": state.runs.lock().len(),
+        })
+        .to_string();
+        let _ = write_http_response(stream, 200, "application/json", &[], payload.as_bytes()).await;
+        return;
+    }
+    if req.method == "GET"
+        && (path == "/dashboard" || path == "/dashboard/")
+        && let Some(ref dash) = state.config.dashboard
+        && let Some(resp) = handle_dashboard_http(dash, &req.method, &path, &req.body).await
+    {
+        let _ = write_http_response(stream, resp.status, resp.content_type, &[], &resp.body).await;
+        return;
+    }
+
+    // Bearer authentication check when `api_key` is configured.
+    if let Some(expected_key) = state.config.api_key.as_deref()
+        && !expected_key.is_empty()
+    {
+        let provided = req
+            .header("authorization")
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .map(str::trim)
+            .unwrap_or("");
+        if !constant_time_eq(provided.as_bytes(), expected_key.as_bytes()) {
+            let _ = write_http_response(
+                stream,
+                401,
+                "application/json",
+                &[],
+                br#"{"error":{"message":"Unauthorized","type":"auth_error"}}"#,
+            )
+            .await;
+            return;
+        }
+    }
+
+    // Authenticated Dashboard SSE & REST Control APIs (`/api/dashboard/*`).
+    if path.starts_with("/api/dashboard/") {
+        let Some(ref dash) = state.config.dashboard else {
+            let _ = write_http_response(
+                stream,
+                404,
+                "application/json",
+                &[],
+                br#"{"error":"dashboard not mounted"}"#,
+            )
+            .await;
+            return;
+        };
+        if req.method == "GET" && path == "/api/dashboard/events" {
+            let recent = dash.telemetry.recent_events();
+            let mut sse = String::new();
+            for ev in recent {
+                if let Ok(line) = serde_json::to_string(&ev) {
+                    sse.push_str(&format!("data: {line}\n\n"));
+                }
+            }
+            if req
+                .query
+                .get("once")
+                .is_some_and(|v| v == "1" || v == "true")
+            {
+                sse.push_str("data: [DONE]\n\n");
+                let _ = write_sse_response(stream, &[], &sse).await;
+                return;
+            }
+            // Stream initial snapshot + live events until timeout or disconnect.
+            let mut rx = dash.telemetry.subscribe();
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            use tokio::io::AsyncWriteExt;
+            if stream.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            if !sse.is_empty() && stream.write_all(sse.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = stream.flush().await;
+            while let Ok(Ok(ev)) =
+                tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await
+            {
+                if let Ok(line) = serde_json::to_string(&ev) {
+                    let frame = format!("data: {line}\n\n");
+                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                    let _ = stream.flush().await;
+                }
+            }
+            return;
+        }
+        if let Some(resp) = handle_dashboard_http(dash, &req.method, &path, &req.body).await {
+            let _ =
+                write_http_response(stream, resp.status, resp.content_type, &[], &resp.body).await;
+            return;
+        }
+    }
+
+    match (req.method.as_str(), path.as_str()) {
+        ("GET", "/v1/models") => {
+            let payload = json!({
+                "object": "list",
+                "data": [{
+                    "id": state.config.default_model,
+                    "object": "model",
+                    "owned_by": "hermes-agent",
+                }]
+            })
+            .to_string();
+            let _ =
+                write_http_response(stream, 200, "application/json", &[], payload.as_bytes()).await;
+        }
+        ("GET", "/v1/capabilities") => {
+            let payload = json!({
+                "features": {
+                    "run_status": true,
+                    "run_events_sse": true,
+                    "run_stop": true,
+                    "run_steer": true,
+                    "session_continuity_header": "X-Hermes-Session-Id",
+                    "session_key_header": "X-Hermes-Session-Key",
+                }
+            })
+            .to_string();
+            let _ =
+                write_http_response(stream, 200, "application/json", &[], payload.as_bytes()).await;
+        }
+        ("POST", "/v1/chat/completions") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_response(
+                    stream,
+                    400,
+                    "application/json",
+                    &[],
+                    br#"{"error":"invalid JSON"}"#,
+                )
+                .await;
+                return;
+            };
+            let sid = req
+                .header("x-hermes-session-id")
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("api_{}", &Uuid::new_v4().simple().to_string()[..12]));
+            let skey = req.header("x-hermes-session-key");
+            let model = body.get("model").and_then(Value::as_str);
+            let is_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
+            let prompt = ApiServerState::extract_prompt(&body);
+
+            let (agent_arc, _, actual_model) = match state.get_or_create_session(&sid, skey, model)
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    let msg = json!({ "error": e }).to_string();
+                    let _ =
+                        write_http_response(stream, 500, "application/json", &[], msg.as_bytes())
+                            .await;
+                    return;
+                }
+            };
+
+            let outcome = {
+                let mut agent = agent_arc.lock().await;
+                agent.run_conversation(&prompt).await
+            };
+            match outcome {
+                Ok(out) => {
+                    let cmpl_id =
+                        format!("chatcmpl-{}", &Uuid::new_v4().simple().to_string()[..12]);
+                    let created = chrono::Utc::now().timestamp();
+                    let session_hdrs = [
+                        ("X-Hermes-Session-Id", sid.as_str()),
+                        ("X-Hermes-Session-Key", skey.unwrap_or(sid.as_str())),
+                    ];
+                    if is_stream {
+                        let chunk1 = json!({
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": actual_model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "role": "assistant", "content": out.final_text },
+                                "finish_reason": Value::Null,
+                            }]
+                        });
+                        let chunk2 = json!({
+                            "id": cmpl_id,
+                            "object": "chat.completion.chunk",
+                            "created": created,
+                            "model": actual_model,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": "stop",
+                            }]
+                        });
+                        let sse = format!("data: {chunk1}\n\ndata: {chunk2}\n\ndata: [DONE]\n\n");
+                        let _ = write_sse_response(stream, &session_hdrs, &sse).await;
+                    } else {
+                        let resp = json!({
+                            "id": cmpl_id,
+                            "object": "chat.completion",
+                            "created": created,
+                            "model": actual_model,
+                            "choices": [{
+                                "index": 0,
+                                "message": {
+                                    "role": "assistant",
+                                    "content": out.final_text,
+                                },
+                                "finish_reason": "stop",
+                            }],
+                            "usage": {
+                                "prompt_tokens": out.usage.input_tokens,
+                                "completion_tokens": out.usage.output_tokens,
+                                "total_tokens": out.usage.input_tokens + out.usage.output_tokens,
+                            }
+                        })
+                        .to_string();
+                        let _ = write_http_response(
+                            stream,
+                            200,
+                            "application/json",
+                            &session_hdrs,
+                            resp.as_bytes(),
+                        )
+                        .await;
+                    }
+                }
+                Err(e) => {
+                    let msg = json!({ "error": e.to_string() }).to_string();
+                    let _ =
+                        write_http_response(stream, 500, "application/json", &[], msg.as_bytes())
+                            .await;
+                }
+            }
+        }
+        ("POST", "/v1/responses") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_response(
+                    stream,
+                    400,
+                    "application/json",
+                    &[],
+                    br#"{"error":"invalid JSON"}"#,
+                )
+                .await;
+                return;
+            };
+            let sid = req
+                .header("x-hermes-session-id")
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("resp_{}", &Uuid::new_v4().simple().to_string()[..12]));
+            let model = body.get("model").and_then(Value::as_str);
+            let prompt = ApiServerState::extract_prompt(&body);
+            let Ok((agent_arc, _, actual_model)) = state.get_or_create_session(&sid, None, model)
+            else {
+                let _ = write_http_response(
+                    stream,
+                    500,
+                    "application/json",
+                    &[],
+                    br#"{"error":"session init failed"}"#,
+                )
+                .await;
+                return;
+            };
+            let outcome = {
+                let mut agent = agent_arc.lock().await;
+                agent.run_conversation(&prompt).await
+            };
+            match outcome {
+                Ok(out) => {
+                    let resp_id = format!("resp_{}", &Uuid::new_v4().simple().to_string()[..12]);
+                    let resp = json!({
+                        "id": resp_id,
+                        "object": "response",
+                        "status": "completed",
+                        "model": actual_model,
+                        "output_text": out.final_text,
+                        "output": [{
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{ "type": "output_text", "text": out.final_text }]
+                        }]
+                    })
+                    .to_string();
+                    let hdrs = [("X-Hermes-Session-Id", sid.as_str())];
+                    let _ = write_http_response(
+                        stream,
+                        200,
+                        "application/json",
+                        &hdrs,
+                        resp.as_bytes(),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    let msg = json!({ "error": e.to_string() }).to_string();
+                    let _ =
+                        write_http_response(stream, 500, "application/json", &[], msg.as_bytes())
+                            .await;
+                }
+            }
+        }
+        ("POST", "/v1/runs") => {
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                let _ = write_http_response(
+                    stream,
+                    400,
+                    "application/json",
+                    &[],
+                    br#"{"error":"invalid JSON"}"#,
+                )
+                .await;
+                return;
+            };
+            let run_id = format!("run_{}", &Uuid::new_v4().simple().to_string()[..12]);
+            let sid = body
+                .get("session_id")
+                .and_then(Value::as_str)
+                .or_else(|| req.header("x-hermes-session-id"))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("sess_{}", &Uuid::new_v4().simple().to_string()[..10]));
+            let model = body.get("model").and_then(Value::as_str);
+            let prompt = ApiServerState::extract_prompt(&body);
+
+            let Ok((agent_arc, _, _)) = state.get_or_create_session(&sid, None, model) else {
+                let _ = write_http_response(
+                    stream,
+                    500,
+                    "application/json",
+                    &[],
+                    br#"{"error":"session init failed"}"#,
+                )
+                .await;
+                return;
+            };
+            let outcome = {
+                let mut agent = agent_arc.lock().await;
+                agent.run_conversation(&prompt).await
+            };
+            match outcome {
+                Ok(out) => {
+                    let events = vec![
+                        json!({ "type": "run.started", "run_id": run_id, "session_id": sid }),
+                        json!({ "type": "run.delta", "run_id": run_id, "delta": out.final_text }),
+                        json!({ "type": "run.completed", "run_id": run_id, "output_text": out.final_text }),
+                    ];
+                    let rec = RunRecord {
+                        run_id: run_id.clone(),
+                        session_id: sid.clone(),
+                        status: "completed".to_string(),
+                        output_text: out.final_text.clone(),
+                        api_calls: out.api_calls,
+                        tool_iterations: out.tool_iterations,
+                        events,
+                    };
+                    state.runs.lock().insert(run_id.clone(), rec);
+                    let resp = json!({
+                        "run_id": run_id,
+                        "session_id": sid,
+                        "status": "completed",
+                        "output_text": out.final_text,
+                        "api_calls": out.api_calls,
+                    })
+                    .to_string();
+                    let _ =
+                        write_http_response(stream, 200, "application/json", &[], resp.as_bytes())
+                            .await;
+                }
+                Err(e) => {
+                    let msg = json!({ "error": e.to_string() }).to_string();
+                    let _ =
+                        write_http_response(stream, 500, "application/json", &[], msg.as_bytes())
+                            .await;
+                }
+            }
+        }
+        ("GET", "/api/sessions") => {
+            let list: Vec<Value> = state
+                .sessions
+                .lock()
+                .values()
+                .map(|s| {
+                    json!({
+                        "session_id": s.session_id,
+                        "session_key": s.session_key,
+                        "model": s.model,
+                        "created_at": s.created_at,
+                    })
+                })
+                .collect();
+            let resp = json!({ "sessions": list }).to_string();
+            let _ =
+                write_http_response(stream, 200, "application/json", &[], resp.as_bytes()).await;
+        }
+        ("POST", "/api/sessions") => {
+            let body = serde_json::from_slice::<Value>(&req.body).unwrap_or_else(|_| json!({}));
+            let sid = body
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("sess_{}", &Uuid::new_v4().simple().to_string()[..10]));
+            let model = body.get("model").and_then(Value::as_str);
+            match state.get_or_create_session(&sid, None, model) {
+                Ok((_, _, actual_model)) => {
+                    let resp = json!({ "session_id": sid, "model": actual_model }).to_string();
+                    let _ =
+                        write_http_response(stream, 201, "application/json", &[], resp.as_bytes())
+                            .await;
+                }
+                Err(e) => {
+                    let msg = json!({ "error": e }).to_string();
+                    let _ =
+                        write_http_response(stream, 500, "application/json", &[], msg.as_bytes())
+                            .await;
+                }
+            }
+        }
+        _ => {
+            // Dynamic routes: `/v1/runs/{run_id}...` and `/api/sessions/{session_id}`
+            if let Some(rest) = path.strip_prefix("/v1/runs/") {
+                if let Some(run_id) = rest.strip_suffix("/events") {
+                    let events = state.runs.lock().get(run_id).map(|r| r.events.clone());
+                    if let Some(evs) = events {
+                        let mut sse = String::new();
+                        for ev in evs {
+                            sse.push_str(&format!("data: {ev}\n\n"));
+                        }
+                        sse.push_str("data: [DONE]\n\n");
+                        let _ = write_sse_response(stream, &[], &sse).await;
+                    } else {
+                        let _ = write_http_response(
+                            stream,
+                            404,
+                            "application/json",
+                            &[],
+                            br#"{"error":"run not found"}"#,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+                if let Some(run_id) = rest.strip_suffix("/steer") {
+                    let sid = state.runs.lock().get(run_id).map(|r| r.session_id.clone());
+                    let body =
+                        serde_json::from_slice::<Value>(&req.body).unwrap_or_else(|_| json!({}));
+                    let msg = body.get("message").and_then(Value::as_str).unwrap_or("");
+                    let intr_opt = sid.as_deref().and_then(|s_id| {
+                        state
+                            .sessions
+                            .lock()
+                            .get(s_id)
+                            .map(|s| Arc::clone(&s.interrupts))
+                    });
+                    if let Some(intr) = intr_opt {
+                        let part = intr.steer(msg);
+                        let resp = json!({ "run_id": run_id, "steer_id": part.ticket }).to_string();
+                        let _ = write_http_response(
+                            stream,
+                            200,
+                            "application/json",
+                            &[],
+                            resp.as_bytes(),
+                        )
+                        .await;
+                        return;
+                    }
+                    let _ = write_http_response(
+                        stream,
+                        404,
+                        "application/json",
+                        &[],
+                        br#"{"error":"run not found"}"#,
+                    )
+                    .await;
+                    return;
+                }
+                if let Some(run_id) = rest.strip_suffix("/stop") {
+                    let sid = state.runs.lock().get(run_id).map(|r| r.session_id.clone());
+                    let intr_opt = sid.as_deref().and_then(|s_id| {
+                        state
+                            .sessions
+                            .lock()
+                            .get(s_id)
+                            .map(|s| Arc::clone(&s.interrupts))
+                    });
+                    if let Some(intr) = intr_opt {
+                        intr.interrupt(Some("api_server:stop"), false).await;
+                        let resp = json!({ "run_id": run_id, "stopped": true }).to_string();
+                        let _ = write_http_response(
+                            stream,
+                            200,
+                            "application/json",
+                            &[],
+                            resp.as_bytes(),
+                        )
+                        .await;
+                        return;
+                    }
+                    let _ = write_http_response(
+                        stream,
+                        404,
+                        "application/json",
+                        &[],
+                        br#"{"error":"run not found"}"#,
+                    )
+                    .await;
+                    return;
+                }
+                if req.method == "GET" {
+                    let rec = state.runs.lock().get(rest).cloned();
+                    if let Some(r) = rec {
+                        let resp = json!({
+                            "run_id": r.run_id,
+                            "session_id": r.session_id,
+                            "status": r.status,
+                            "output_text": r.output_text,
+                            "api_calls": r.api_calls,
+                            "tool_iterations": r.tool_iterations,
+                        })
+                        .to_string();
+                        let _ = write_http_response(
+                            stream,
+                            200,
+                            "application/json",
+                            &[],
+                            resp.as_bytes(),
+                        )
+                        .await;
+                    } else {
+                        let _ = write_http_response(
+                            stream,
+                            404,
+                            "application/json",
+                            &[],
+                            br#"{"error":"run not found"}"#,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+            }
+            if let Some(sid) = path.strip_prefix("/api/sessions/") {
+                if req.method == "DELETE" {
+                    let existed = state.sessions.lock().remove(sid).is_some();
+                    let status = if existed { 200 } else { 404 };
+                    let resp = json!({ "deleted": existed, "session_id": sid }).to_string();
+                    let _ = write_http_response(
+                        stream,
+                        status,
+                        "application/json",
+                        &[],
+                        resp.as_bytes(),
+                    )
+                    .await;
+                    return;
+                }
+                if req.method == "GET" {
+                    let info = state.sessions.lock().get(sid).map(|s| {
+                        json!({
+                            "session_id": s.session_id,
+                            "session_key": s.session_key,
+                            "model": s.model,
+                            "created_at": s.created_at,
+                        })
+                    });
+                    if let Some(v) = info {
+                        let _ = write_http_response(
+                            stream,
+                            200,
+                            "application/json",
+                            &[],
+                            v.to_string().as_bytes(),
+                        )
+                        .await;
+                    } else {
+                        let _ = write_http_response(
+                            stream,
+                            404,
+                            "application/json",
+                            &[],
+                            br#"{"error":"session not found"}"#,
+                        )
+                        .await;
+                    }
+                    return;
+                }
+            }
+            let _ = write_http_response(
+                stream,
+                404,
+                "application/json",
+                &[],
+                br#"{"error":"not found"}"#,
+            )
+            .await;
+        }
+    }
+}

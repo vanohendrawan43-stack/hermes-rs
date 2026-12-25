@@ -1,0 +1,126 @@
+//! Raft platform adapter mirrored from `./reference/hermes-agent/plugins/platforms/raft/`.
+//!
+//! - Env vars: `RAFT_PROFILE`, `RAFT_API_URL`, `RAFT_TOKEN`
+
+use std::collections::HashMap;
+
+use async_trait::async_trait;
+use serde_json::{Value, json};
+
+use crate::adapter::{MessageEvent, MessageType, PlatformAdapter, SendResult};
+use crate::platforms::build_http_client;
+use crate::session::{Platform, SessionSource};
+
+pub struct RaftAdapter {
+    profile: String,
+    api_url: String,
+    token: Option<String>,
+    client: reqwest::Client,
+}
+
+impl RaftAdapter {
+    pub fn new(
+        profile: impl Into<String>,
+        api_url: impl Into<String>,
+        token: Option<String>,
+    ) -> Self {
+        let base = api_url.into().trim_end_matches('/').to_string();
+        let client = build_http_client(&base);
+        Self {
+            profile: profile.into(),
+            api_url: base,
+            token,
+            client,
+        }
+    }
+
+    pub fn from_env() -> Option<Self> {
+        let prof = std::env::var("RAFT_PROFILE").ok()?;
+        let url = std::env::var("RAFT_API_URL").ok()?;
+        if prof.trim().is_empty() || url.trim().is_empty() {
+            return None;
+        }
+        let tok = std::env::var("RAFT_TOKEN")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        Some(Self::new(prof.trim(), url.trim(), tok))
+    }
+
+    pub fn parse_event(ev: &Value) -> Option<MessageEvent> {
+        let text = ev.get("text").and_then(Value::as_str)?.to_string();
+        let room_id = ev
+            .get("room_id")
+            .or_else(|| ev.get("chat_id"))
+            .and_then(Value::as_str)?
+            .to_string();
+        let id = ev
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("rf0")
+            .to_string();
+        let mut source = SessionSource::new(Platform::Raft, room_id);
+        source.chat_type = "group".to_string();
+        source.user_id = ev
+            .get("sender_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        source.message_id = Some(id.clone());
+        Some(MessageEvent {
+            message_id: id,
+            text,
+            message_type: MessageType::Text,
+            source,
+            metadata: HashMap::new(),
+        })
+    }
+}
+
+#[async_trait]
+impl PlatformAdapter for RaftAdapter {
+    fn platform(&self) -> Platform {
+        Platform::Raft
+    }
+
+    fn max_message_length(&self) -> usize {
+        8192
+    }
+
+    async fn connect(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn disconnect(&self) -> Result<(), String> {
+        Ok(())
+    }
+
+    async fn send(
+        &self,
+        chat_id: &str,
+        content: &str,
+        _metadata: Option<&Value>,
+    ) -> Result<SendResult, String> {
+        let mut req = self
+            .client
+            .post(format!("{}/rooms/{chat_id}/messages", self.api_url))
+            .json(&json!({ "profile": self.profile, "text": content }));
+        if let Some(ref tok) = self.token {
+            req = req.bearer_auth(tok);
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| format!("raft send failed: {e}"))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let txt = resp.text().await.unwrap_or_default();
+            return Ok(SendResult::err(format!("HTTP {status}: {txt}")));
+        }
+        let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or("rf_ok")
+            .to_string();
+        Ok(SendResult::ok(id))
+    }
+}

@@ -1,0 +1,31 @@
+[package]
+name = "hermes-os"
+description = "Native OS process-tree sandbox (Win32 Job Objects / POSIX process groups), cross-OS background service manager, and headless-safe system tray controller for hermes-rs (Fase 15)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Optional native desktop tray backend hook (disabled by default so workspace builds stay headless-safe).
+tray = []
+
+[dependencies]
+parking_lot.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

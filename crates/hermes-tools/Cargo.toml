@@ -1,0 +1,40 @@
+[package]
+name = "hermes-tools"
+description = "ToolRegistry, parallel path-scoped tool executor, Tool Search deferral bridge, ApprovalGate engine, MCP client, and built-in tools for hermes-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hermes-types.workspace = true
+hermes-memory.workspace = true
+hermes-sandbox.workspace = true
+hermes-wasm.workspace = true
+
+async-trait.workspace = true
+base64.workspace = true
+chrono.workspace = true
+eventsource-stream.workspace = true
+futures.workspace = true
+globset.workspace = true
+hex.workspace = true
+ignore.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+wat.workspace = true
+wiremock.workspace = true

@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Hermes-RS Observatory &amp; Control Dashboard</title>
+<style>
+  :root {
+    --bg: #0b0f17; --panel: #121826; --border: #232d42;
+    --text: #e6edf7; --muted: #8b9bb4; --accent: #5eead4; --warn: #fbbf24; --danger: #f87171;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
+  header { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  header h1 { margin: 0; font-size: 16px; letter-spacing: 0.4px; color: var(--accent); }
+  nav { display: flex; gap: 8px; padding: 10px 20px; border-bottom: 1px solid var(--border); }
+  nav button { background: transparent; border: 1px solid var(--border); color: var(--text); padding: 6px 12px; border-radius: 6px; cursor: pointer; }
+  nav button.active { background: var(--accent); color: #071217; border-color: var(--accent); font-weight: 600; }
+  main { padding: 18px 20px; max-width: 1200px; margin: 0 auto; }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .metric { font-size: 22px; font-weight: 700; color: var(--accent); }
+  .muted { color: var(--muted); font-size: 12px; }
+  textarea, input { width: 100%; background: #0a0e16; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-family: ui-monospace, monospace; }
+  pre { background: #0a0e16; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
+  .btn { background: var(--accent); color: #071217; border: none; padding: 7px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
+  .btn-danger { background: var(--danger); color: #fff; }
+  .hidden { display: none; }
+</style>
+</head>
+<body>
+<header>
+  <h1>HERMES-RS // Embedded Observatory</h1>
+  <div style="display:flex;gap:8px;align-items:center;">
+    <input id="apiToken" type="password" placeholder="Bearer token (if configured)" style="width:220px;" />
+    <span id="connStatus" class="muted">connecting...</span>
+  </div>
+</header>
+<nav>
+  <button class="active" onclick="showTab('telemetry', this)">Live Telemetry</button>
+  <button onclick="showTab('budget', this)">Cost &amp; Tokens</button>
+  <button onclick="showTab('memory', this)">Memory Editor</button>
+  <button onclick="showTab('skills', this)">Skills</button>
+  <button onclick="showTab('cron', this)">Cron &amp; Approvals</button>
+</nav>
+<main>
+  <section id="tab-telemetry" class="card">
+    <h3>Live Trace Waterfall (SSE)</h3>
+    <div id="eventsLog" class="muted">Waiting for telemetry events...</div>
+  </section>
+  <section id="tab-budget" class="card hidden">
+    <h3>Cost &amp; Token Observatory (ext_budget_ledger)</h3>
+    <div class="grid" id="budgetCards"></div>
+    <pre id="budgetDetails">Loading...</pre>
+  </section>
+  <section id="tab-memory" class="card hidden">
+    <h3>Memory Editor (MEMORY.md / USER.md)</h3>
+    <p class="muted">MEMORY.md</p>
+    <textarea id="memText" rows="8"></textarea>
+    <div style="margin-top:8px;"><button class="btn" onclick="saveMemory('memory')">Save MEMORY.md</button></div>
+    <p class="muted" style="margin-top:16px;">USER.md</p>
+    <textarea id="userText" rows="6"></textarea>
+    <div style="margin-top:8px;"><button class="btn" onclick="saveMemory('user')">Save USER.md</button></div>
+  </section>
+  <section id="tab-skills" class="card hidden">
+    <h3>Skills Editor</h3>
+    <pre id="skillsList">Loading...</pre>
+  </section>
+  <section id="tab-cron" class="card hidden">
+    <h3>Cron Jobs &amp; Interactive Approvals</h3>
+    <pre id="cronList">Loading...</pre>
+    <h4>Pending Approvals</h4>
+    <div id="approvalsList" class="muted">None</div>
+  </section>
+</main>
+<script>
+  function authHeaders() {
+    const tok = document.getElementById('apiToken').value.trim();
+    return tok ? { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
+  }
+  function showTab(name, btn) {
+    document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
+    document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+    document.getElementById('tab-' + name).classList.remove('hidden');
+    if (btn) btn.classList.add('active');
+    if (name === 'budget') loadBudget();
+    if (name === 'memory') loadMemory();
+    if (name === 'skills') loadSkills();
+    if (name === 'cron') { loadCron(); loadApprovals(); }
+  }
+  async function loadBudget() {
+    const r = await fetch('/api/dashboard/budget', { headers: authHeaders() });
+    const d = await r.json();
+    document.getElementById('budgetDetails').textContent = JSON.stringify(d, null, 2);
+  }
+  async function loadMemory() {
+    const r = await fetch('/api/dashboard/memory', { headers: authHeaders() });
+    const d = await r.json();
+    document.getElementById('memText').value = (d.memory_entries || []).join('\n§\n');
+    document.getElementById('userText').value = (d.user_entries || []).join('\n§\n');
+  }
+  async function saveMemory(target) {
+    const content = document.getElementById(target === 'memory' ? 'memText' : 'userText').value;
+    await fetch('/api/dashboard/memory', { method: 'PUT', headers: authHeaders(), body: JSON.stringify({ target, content }) });
+    await loadMemory();
+  }
+  async function loadSkills() {
+    const r = await fetch('/api/dashboard/skills', { headers: authHeaders() });
+    document.getElementById('skillsList').textContent = JSON.stringify(await r.json(), null, 2);
+  }
+  async function loadCron() {
+    const r = await fetch('/api/dashboard/cron', { headers: authHeaders() });
+    document.getElementById('cronList').textContent = JSON.stringify(await r.json(), null, 2);
+  }
+  async function loadApprovals() {
+    const r = await fetch('/api/dashboard/approvals', { headers: authHeaders() });
+    const d = await r.json();
+    document.getElementById('approvalsList').textContent = JSON.stringify(d.pending || [], null, 2);
+  }
+  const es = new EventSource('/api/dashboard/events');
+  es.onopen = () => document.getElementById('connStatus').textContent = 'SSE connected';
+  es.onmessage = (e) => {
+    const log = document.getElementById('eventsLog');
+    const div = document.createElement('pre');
+    div.textContent = e.data;
+    log.prepend(div);
+  };
+</script>
+</body>
+</html>

@@ -1,0 +1,43 @@
+[package]
+name = "hermes-batch"
+description = "Parallel trajectory generation runner, 17 toolset distributions, and ShareGPT trajectory compressor for hermes-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "hermes_batch"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hermes-batch"
+path = "src/bin/hermes-batch.rs"
+
+[[bin]]
+name = "hermes-compress"
+path = "src/bin/hermes-compress.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+hermes-types.workspace = true
+hermes-providers.workspace = true
+hermes-core.workspace = true
+
+chrono.workspace = true
+clap.workspace = true
+parking_lot.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yml.workspace = true
+tokio.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+async-trait.workspace = true
+futures.workspace = true
+tempfile.workspace = true
+tokio-util.workspace = true

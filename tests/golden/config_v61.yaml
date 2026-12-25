@@ -1,0 +1,72 @@
+# Golden fixture derived from reference/hermes-agent/cli-config.yaml.example (v61)
+_config_version: 61
+
+database:
+  journal_mode: "wal"
+  wal_autocheckpoint: 1000
+  journal_size_limit: 67108864
+  synchronous: "FULL"
+
+runtime:
+  nofile_soft_limit: 4096
+  malloc_arena_max: 4
+  disk_reserve_mb: 16
+
+attachments:
+  storage: "hermes-home"
+
+plugins:
+  clone_timeout_seconds: 300
+
+model:
+  default: "anthropic/claude-opus-4.6"
+  provider: "auto"
+  base_url: "https://openrouter.ai/api/v1"
+  streaming: true
+  context_length: 200000
+
+providers:
+  my-proxy:
+    base_url: "https://llm.internal.example.com/v1"
+    key_env: "MY_PROXY_API_KEY"
+    api_mode: chat_completions
+    session_affinity_header: "x-litellm-session-id"
+    request_timeout_seconds: 120
+    extra_headers:
+      X-Client-Name: "hermes-agent"
+
+timeouts:
+  tools:
+    concurrent_batch: 420
+    sequential_call: 420
+
+memory:
+  memory_enabled: true
+  user_profile_enabled: true
+  memory_char_limit: 2200
+  user_char_limit: 1375
+  nudge_interval: 10
+
+skills:
+  creation_nudge_interval: 10
+  index_desc_limit: 60
+
+compression:
+  enabled: true
+  threshold_percent: 0.50
+  protect_first_n: 3
+  protect_last_n: 20
+  summary_target_ratio: 0.20
+
+mcp_servers:
+  filesystem:
+    command: "npx"
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+    timeout: 300
+    supports_parallel_tool_calls: true
+
+custom_plugin_section:
+  nested_flag: true
+  items:
+    - alpha
+    - beta

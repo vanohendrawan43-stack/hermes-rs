@@ -1,0 +1,42 @@
+{
+  "schema_version": 35,
+  "fts_storage_version": 3,
+  "tables": [
+    "schema_version",
+    "system_prompts",
+    "sessions",
+    "messages",
+    "tool_attempts",
+    "session_model_usage",
+    "runtime_epoch",
+    "session_admissions",
+    "worker_executions",
+    "worker_receipts",
+    "state_meta",
+    "sessions_change_journal",
+    "gateway_routing",
+    "gateway_hygiene_state",
+    "conversation_generations",
+    "gateway_heartbeats",
+    "compression_locks",
+    "session_turn_leases",
+    "async_delegations",
+    "resumable_subagents"
+  ],
+  "views": [
+    "messages_fts_src",
+    "messages_fts_trigram_src"
+  ],
+  "fts_virtual_tables": [
+    "messages_fts",
+    "messages_fts_trigram"
+  ],
+  "fts_triggers": [
+    "messages_fts_insert",
+    "messages_fts_delete",
+    "messages_fts_update",
+    "messages_fts_trigram_insert",
+    "messages_fts_trigram_delete",
+    "messages_fts_trigram_update"
+  ]
+}

@@ -1,0 +1,6 @@
+══════════════════════════════════════════════
+MEMORY (your personal notes) [2% — 56/2,200 chars]
+══════════════════════════════════════════════
+Project uses Rust 2024 edition
+§
+Always run cargo clippy

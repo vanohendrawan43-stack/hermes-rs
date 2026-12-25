@@ -1,0 +1,35 @@
+[package]
+name = "hermes-voice"
+description = "Pure-Rust offline voice pipeline (PCM/WAV, energy+ZCR VAD, Wake-Word, pluggable STT/TTS engines, and barge-in AIAgent session controller) for hermes-rs (Fase 16)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+# Optional local whisper.cpp C++ FFI backend hook (disabled by default so workspace builds stay 100% pure-Rust & fast).
+local-whisper = []
+
+[dependencies]
+hermes-core.workspace = true
+
+async-trait.workspace = true
+parking_lot.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+futures.workspace = true
+hermes-providers.workspace = true
+hermes-types.workspace = true
+tempfile.workspace = true
+wiremock.workspace = true

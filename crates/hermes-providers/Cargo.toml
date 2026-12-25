@@ -1,0 +1,37 @@
+[package]
+name = "hermes-providers"
+description = "LLM ProviderTransport implementations, 37 provider profiles, streaming/tool-call parsers, auth/credential pool, and AuxiliaryClient for hermes-rs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hermes-types.workspace = true
+
+async-trait.workspace = true
+aws-credential-types.workspace = true
+aws-sigv4.workspace = true
+aws-smithy-eventstream.workspace = true
+aws-smithy-runtime-api.workspace = true
+bytes.workspace = true
+eventsource-stream.workspace = true
+futures.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+aws-smithy-types.workspace = true
+wiremock.workspace = true
