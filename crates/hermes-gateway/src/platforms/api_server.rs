@@ -262,14 +262,25 @@ async fn handle_api_request(
     }
 
     // Bearer authentication check when `api_key` is configured.
+    // Also accepts `?token=<api_key>` on GET `/api/dashboard/events` for browser EventSource.
     if let Some(expected_key) = state.config.api_key.as_deref()
         && !expected_key.is_empty()
     {
-        let provided = req
+        let header_tok = req
             .header("authorization")
             .and_then(|h| h.strip_prefix("Bearer "))
             .map(str::trim)
-            .unwrap_or("");
+            .filter(|s| !s.is_empty());
+        let query_tok = if req.method == "GET" && path == "/api/dashboard/events" {
+            req.query
+                .get("token")
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        } else {
+            None
+        };
+        let provided = header_tok.or(query_tok).unwrap_or("");
         if !constant_time_eq(provided.as_bytes(), expected_key.as_bytes()) {
             let _ = write_http_response(
                 stream,
@@ -313,9 +324,9 @@ async fn handle_api_request(
                 let _ = write_sse_response(stream, &[], &sse).await;
                 return;
             }
-            // Stream initial snapshot + live events until timeout or disconnect.
+            // Stream initial snapshot + live events with keep-alive heartbeats until disconnect.
             let mut rx = dash.telemetry.subscribe();
-            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
+            let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n: connected\n\n";
             use tokio::io::AsyncWriteExt;
             if stream.write_all(head.as_bytes()).await.is_err() {
                 return;
@@ -324,15 +335,25 @@ async fn handle_api_request(
                 return;
             }
             let _ = stream.flush().await;
-            while let Ok(Ok(ev)) =
-                tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await
-            {
-                if let Ok(line) = serde_json::to_string(&ev) {
-                    let frame = format!("data: {line}\n\n");
-                    if stream.write_all(frame.as_bytes()).await.is_err() {
-                        break;
+            loop {
+                match tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv()).await {
+                    Ok(Ok(ev)) => {
+                        if let Ok(line) = serde_json::to_string(&ev) {
+                            let frame = format!("data: {line}\n\n");
+                            if stream.write_all(frame.as_bytes()).await.is_err() {
+                                break;
+                            }
+                            let _ = stream.flush().await;
+                        }
                     }
-                    let _ = stream.flush().await;
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
+                    Ok(Err(tokio::sync::broadcast::error::RecvError::Closed)) => break,
+                    Err(_) => {
+                        if stream.write_all(b": keepalive\n\n").await.is_err() {
+                            break;
+                        }
+                        let _ = stream.flush().await;
+                    }
                 }
             }
             return;

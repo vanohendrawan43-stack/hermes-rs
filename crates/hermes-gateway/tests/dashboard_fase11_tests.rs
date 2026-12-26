@@ -143,7 +143,7 @@ async fn test_embedded_dashboard_spa_auth_sse_budget_memory_skills_cron_and_appr
         .unwrap();
     assert_eq!(unauth.status(), 401);
 
-    // 3. SSE telemetry stream (`GET /api/dashboard/events?once=1`)
+    // 3. SSE telemetry stream (`GET /api/dashboard/events?once=1`) via Bearer & `?token=` (browser EventSource)
     let sse_resp = client
         .get(format!("{base}/api/dashboard/events?once=1"))
         .bearer_auth("dash-secret-tok")
@@ -155,6 +155,21 @@ async fn test_embedded_dashboard_spa_auth_sse_budget_memory_skills_cron_and_appr
     assert!(sse_text.contains("llm_latency"));
     assert!(sse_text.contains("read_file"));
     assert!(sse_text.contains("data: [DONE]"));
+
+    let sse_query_ok = client
+        .get(format!(
+            "{base}/api/dashboard/events?once=1&token=dash-secret-tok"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_query_ok.status(), 200);
+    let sse_query_bad = client
+        .get(format!("{base}/api/dashboard/events?once=1&token=wrong"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_query_bad.status(), 401);
 
     // 4. Budget observatory (`GET /api/dashboard/budget`) aggregates `ext_budget_ledger`
     let bud: Value = client

@@ -32,7 +32,8 @@
 <header>
   <h1>HERMES-RS // Embedded Observatory</h1>
   <div style="display:flex;gap:8px;align-items:center;">
-    <input id="apiToken" type="password" placeholder="Bearer token (if configured)" style="width:220px;" />
+    <input id="apiToken" type="password" placeholder="Bearer token (if configured)" style="width:240px;" />
+    <button class="btn" onclick="connectSse(true)">Connect</button>
     <span id="connStatus" class="muted">connecting...</span>
   </div>
 </header>
@@ -74,11 +75,14 @@
   </section>
 </main>
 <script>
+  let activeTab = 'telemetry';
+  let es = null;
   function authHeaders() {
     const tok = document.getElementById('apiToken').value.trim();
     return tok ? { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
   }
   function showTab(name, btn) {
+    activeTab = name;
     document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
     document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
     document.getElementById('tab-' + name).classList.remove('hidden');
@@ -117,14 +121,48 @@
     const d = await r.json();
     document.getElementById('approvalsList').textContent = JSON.stringify(d.pending || [], null, 2);
   }
-  const es = new EventSource('/api/dashboard/events');
-  es.onopen = () => document.getElementById('connStatus').textContent = 'SSE connected';
-  es.onmessage = (e) => {
-    const log = document.getElementById('eventsLog');
-    const div = document.createElement('pre');
-    div.textContent = e.data;
-    log.prepend(div);
-  };
+  function setConnStatus(text, color) {
+    const el = document.getElementById('connStatus');
+    el.textContent = text;
+    el.style.color = color || 'var(--muted)';
+  }
+  function connectSse(reloadActiveTab) {
+    const tok = document.getElementById('apiToken').value.trim();
+    if (tok) {
+      try { localStorage.setItem('hermes_api_token', tok); } catch (_) {}
+    } else {
+      try { localStorage.removeItem('hermes_api_token'); } catch (_) {}
+    }
+    if (es) { es.close(); es = null; }
+    setConnStatus('connecting...', 'var(--warn)');
+    const url = tok ? '/api/dashboard/events?token=' + encodeURIComponent(tok) : '/api/dashboard/events';
+    es = new EventSource(url);
+    es.onopen = () => setConnStatus('SSE connected', 'var(--accent)');
+    es.onerror = () => setConnStatus(tok ? 'auth/connection error' : 'token required', 'var(--danger)');
+    es.onmessage = (e) => {
+      const log = document.getElementById('eventsLog');
+      if (log.textContent.trim() === 'Waiting for telemetry events...') log.textContent = '';
+      const div = document.createElement('pre');
+      div.textContent = e.data;
+      log.prepend(div);
+    };
+    if (reloadActiveTab) {
+      if (activeTab === 'budget') loadBudget();
+      if (activeTab === 'memory') loadMemory();
+      if (activeTab === 'skills') loadSkills();
+      if (activeTab === 'cron') { loadCron(); loadApprovals(); }
+    }
+  }
+  (function initDashboard() {
+    try {
+      const saved = localStorage.getItem('hermes_api_token');
+      if (saved) document.getElementById('apiToken').value = saved;
+    } catch (_) {}
+    document.getElementById('apiToken').addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') connectSse(true);
+    });
+    connectSse(false);
+  })();
 </script>
 </body>
 </html>
