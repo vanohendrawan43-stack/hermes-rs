@@ -194,11 +194,41 @@ impl ProviderTransport for ChatCompletionsTransport {
             pool.mark_success(key);
         }
 
-        if !is_streaming {
-            let payload: Value = tokio::select! {
+        let content_type = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let response_is_sse = content_type.contains("text/event-stream");
+        let response_is_json = content_type.contains("application/json");
+
+        // Resilient SSE vs JSON handling (Wave 3 Bug #5):
+        // - If server returned `application/json` even when streaming was requested, parse JSON.
+        // - If server returned `text/event-stream` (or `data:` body) even when non-streaming was requested, parse SSE.
+        if (!is_streaming && !response_is_sse) || (is_streaming && response_is_json) {
+            let raw_text = tokio::select! {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                res = response.json() => res?,
+                res = response.text() => res?,
             };
+            let trimmed = raw_text.trim_start();
+            if trimmed.starts_with("data:") {
+                let mut events = Vec::new();
+                for line in raw_text.lines() {
+                    let l = line.trim();
+                    if let Some(data) = l.strip_prefix("data:") {
+                        let d = data.trim();
+                        if d.is_empty() || d == "[DONE]" {
+                            continue;
+                        }
+                        if let Ok(chunk) = serde_json::from_str::<Value>(d) {
+                            events.extend(parse_sse_chunk(&chunk));
+                        }
+                    }
+                }
+                return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
+            }
+            let payload: Value = serde_json::from_str(&raw_text)?;
             let events = parse_nonstream_response(&payload)?;
             return Ok(Box::pin(stream::iter(events.into_iter().map(Ok))));
         }

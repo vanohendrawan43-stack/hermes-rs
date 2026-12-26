@@ -94,6 +94,8 @@ async fn run_cli(cli: Cli) -> Result<(), String> {
         yolo,
         telemetry: None,
         approval_queue: None,
+        approval_notifier: None,
+        shared_mcp: None,
         prompter_override,
         desktop_bridge: None,
         skill_filter: (!cli.skills.is_empty()).then_some(cli.skills.clone()),

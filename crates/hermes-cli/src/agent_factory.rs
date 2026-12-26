@@ -65,12 +65,17 @@ use uuid::Uuid;
 use crate::acp::AgentFactory;
 use crate::{build_transport, lookup_env_key, merged_env_map};
 
+/// Optional callback invoked when `DashboardApprovalPrompter` enqueues a pending approval
+/// so the originating chat platform (e.g. Telegram) can immediately notify the user (Wave 3 Bug #7).
+pub type ApprovalNotifyCallback = Arc<dyn Fn(String, String, String) + Send + Sync>;
+
 /// Interactive approval prompter that forwards `Manual`/`Ask` requests into `DashboardApprovalQueue`
 /// and blocks until an operator clicks Approve or Deny in the Web Dashboard.
 pub struct DashboardApprovalPrompter {
     queue: Arc<DashboardApprovalQueue>,
     session_id: String,
     timeout: Duration,
+    notifier: Option<ApprovalNotifyCallback>,
 }
 
 impl DashboardApprovalPrompter {
@@ -83,13 +88,26 @@ impl DashboardApprovalPrompter {
             queue,
             session_id: session_id.into(),
             timeout,
+            notifier: None,
         }
+    }
+
+    pub fn with_notifier(mut self, notifier: ApprovalNotifyCallback) -> Self {
+        self.notifier = Some(notifier);
+        self
     }
 }
 
 #[async_trait]
 impl InteractivePrompter for DashboardApprovalPrompter {
     async fn prompt(&self, title: &str, detail: &str) -> ApprovalDecision {
+        if let Some(ref notify) = self.notifier {
+            notify(
+                self.session_id.clone(),
+                title.to_string(),
+                detail.to_string(),
+            );
+        }
         match self
             .queue
             .enqueue_and_wait(&self.session_id, title, detail, self.timeout)
@@ -104,6 +122,35 @@ impl InteractivePrompter for DashboardApprovalPrompter {
             },
         }
     }
+}
+
+/// Connect all enabled `cfg.mcp_servers` into a shared `Arc<McpManager>` for long-running
+/// daemons (`hermes gateway run`, `dashboard`, `desktop`, `acp`, Wave 3 Bug #3).
+pub async fn connect_shared_mcp(cfg: &HermesConfig) -> Arc<McpManager> {
+    let mgr = Arc::new(McpManager::new());
+    for (srv_name, srv_cfg) in &cfg.mcp_servers {
+        if !srv_cfg.enabled {
+            continue;
+        }
+        mgr.add_server(srv_name.clone(), srv_cfg.clone());
+        match mgr.connect_server(srv_name).await {
+            Ok(_) => {
+                log_stderr(
+                    "INFO",
+                    "mcp",
+                    &format!("connected shared MCP server '{srv_name}'"),
+                );
+            }
+            Err(e) => {
+                log_stderr(
+                    "WARN",
+                    "mcp",
+                    &format!("failed to connect shared MCP server '{srv_name}': {e}"),
+                );
+            }
+        }
+    }
+    mgr
 }
 
 /// Options for assembling a full production `AIAgent`.
@@ -122,6 +169,8 @@ pub struct ProductionAgentOptions {
     pub yolo: bool,
     pub telemetry: Option<Arc<dyn TelemetrySink>>,
     pub approval_queue: Option<Arc<DashboardApprovalQueue>>,
+    pub approval_notifier: Option<ApprovalNotifyCallback>,
+    pub shared_mcp: Option<Arc<McpManager>>,
     pub prompter_override: Option<Arc<dyn InteractivePrompter>>,
     pub desktop_bridge: Option<Arc<dyn DesktopUiBridge>>,
     pub skill_filter: Option<Vec<String>>,
@@ -518,7 +567,9 @@ pub fn build_production_agent_sync(
             .map_err(|e| format!("failed to open state.db: {e}"))?,
     );
 
-    let budget_guard: Option<Arc<dyn BudgetChecker>> = if opts.cfg.extensions.budget.enabled {
+    // Always attach BudgetGuard when SessionDb is available so `ext_budget_ledger` records
+    // calls & tokens for the Dashboard observatory even when `budget.enabled == false` (Wave 3 Bug #9).
+    let budget_guard: Option<Arc<dyn BudgetChecker>> =
         match BudgetGuard::new(Arc::clone(&db), opts.cfg.extensions.budget.clone()) {
             Ok(g) => Some(Arc::new(g)),
             Err(e) => {
@@ -529,10 +580,7 @@ pub fn build_production_agent_sync(
                 );
                 None
             }
-        }
-    } else {
-        None
-    };
+        };
 
     let base_transport = build_transport(
         &opts.cfg,
@@ -610,11 +658,15 @@ pub fn build_production_agent_sync(
     }
     let prompter: Option<Arc<dyn InteractivePrompter>> = opts.prompter_override.or_else(|| {
         opts.approval_queue.map(|q| {
-            Arc::new(DashboardApprovalPrompter::new(
+            let mut p = DashboardApprovalPrompter::new(
                 q,
                 opts.session_id.as_deref().unwrap_or("default"),
                 Duration::from_secs(120),
-            )) as Arc<dyn InteractivePrompter>
+            );
+            if let Some(notifier) = opts.approval_notifier.clone() {
+                p = p.with_notifier(notifier);
+            }
+            Arc::new(p) as Arc<dyn InteractivePrompter>
         })
     });
     let approval_gate = Arc::new(HermesApprovalGate::from_config(
@@ -753,6 +805,23 @@ pub fn build_production_agent_sync(
         }
     }
 
+    // Register tools from any pre-connected shared MCP manager (gateway/dashboard/acp, Wave 3 Bug #3).
+    if let Some(ref shared_mcp) = opts.shared_mcp {
+        for (srv_name, srv_cfg) in &opts.cfg.mcp_servers {
+            if !srv_cfg.enabled {
+                continue;
+            }
+            match shared_mcp.register_into_registry(srv_name, &registry, None) {
+                Ok(names) => registered.extend(names),
+                Err(e) => log_stderr(
+                    "WARN",
+                    "mcp",
+                    &format!("failed to register shared MCP server '{srv_name}' tools: {e}"),
+                ),
+            }
+        }
+    }
+
     let mut agent = AIAgent::new(agent_cfg, transport, Some(auxiliary))
         .with_tool_dispatcher(Arc::clone(&registry) as Arc<dyn ToolDispatcher>)
         .with_session_db(Arc::clone(&db))
@@ -776,7 +845,18 @@ pub fn build_production_agent_sync(
     }
 
     if let Some(sid) = opts.session_id {
-        agent = agent.with_session_id(sid);
+        agent = agent.with_session_id(sid.clone());
+        // Automatically hydrate recent persisted messages on session reopen/restart and repair
+        // any orphaned `tool_calls` from an interrupted prior turn (Wave 3 Bug #2).
+        if let Ok(existing) = db.get_messages(&sid)
+            && !existing.is_empty()
+        {
+            const MAX_HYDRATE_MESSAGES: usize = 50;
+            let start = existing.len().saturating_sub(MAX_HYDRATE_MESSAGES);
+            let slice = existing[start..].to_vec();
+            let (repaired, _) = hermes_types::session_rules::repair_message_sequence(slice);
+            agent.messages = repaired;
+        }
     }
     if let Some(guard) = budget_guard {
         agent = agent.with_budget_guard(guard);
@@ -877,6 +957,29 @@ pub fn production_agent_factory_with_desktop(
     approval_queue: Option<Arc<DashboardApprovalQueue>>,
     desktop_bridge: Option<Arc<dyn DesktopUiBridge>>,
 ) -> AgentFactory {
+    production_agent_factory_full(
+        paths,
+        platform,
+        telemetry,
+        approval_queue,
+        None,
+        None,
+        desktop_bridge,
+    )
+}
+
+/// Full production `AgentFactory` supporting shared `McpManager`, `ApprovalNotifyCallback`,
+/// `DesktopUiBridge`, `TelemetrySink`, and `DashboardApprovalQueue`.
+#[allow(clippy::too_many_arguments)]
+pub fn production_agent_factory_full(
+    paths: HermesPaths,
+    platform: impl Into<String>,
+    telemetry: Option<Arc<dyn TelemetrySink>>,
+    approval_queue: Option<Arc<DashboardApprovalQueue>>,
+    approval_notifier: Option<ApprovalNotifyCallback>,
+    shared_mcp: Option<Arc<McpManager>>,
+    desktop_bridge: Option<Arc<dyn DesktopUiBridge>>,
+) -> AgentFactory {
     let platform = platform.into();
     Arc::new(move |session_id: &str, model_override: Option<&str>| {
         let cfg = HermesConfig::load(&paths).map_err(|e| e.to_string())?;
@@ -895,6 +998,8 @@ pub fn production_agent_factory_with_desktop(
             yolo: false,
             telemetry: telemetry.clone(),
             approval_queue: approval_queue.clone(),
+            approval_notifier: approval_notifier.clone(),
+            shared_mcp: shared_mcp.clone(),
             prompter_override: None,
             desktop_bridge: desktop_bridge.clone(),
             skill_filter: None,

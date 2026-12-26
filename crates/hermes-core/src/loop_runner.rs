@@ -32,27 +32,47 @@ use crate::{CoreError, CoreResult};
 const MAX_API_RETRIES: usize = 3;
 const TURN_LEASE_TTL: Duration = Duration::from_secs(300);
 
+/// RAII guard guaranteeing `session_turn_leases` is released on normal return, error,
+/// future drop/cancellation, or panic (Wave 3 Bug #1).
+struct TurnLeaseGuard {
+    db: std::sync::Arc<hermes_memory::sqlite::SessionDb>,
+    session_id: String,
+    holder: String,
+}
+
+impl Drop for TurnLeaseGuard {
+    fn drop(&mut self) {
+        if let Err(e) = self.db.release_turn_lease(&self.session_id, &self.holder) {
+            log_stderr(
+                "WARN",
+                "core",
+                &format!("failed to release turn lease for {}: {e}", self.session_id),
+            );
+        }
+    }
+}
+
 /// Execute one complete user turn through the Hermes runtime loop.
 pub async fn run_conversation(agent: &mut AIAgent, user_input: &str) -> CoreResult<TurnOutcome> {
     let session_id = agent.session_id.clone();
     let lease_holder = format!("hermes-rs-{}", std::process::id());
 
-    // 1. Acquire durable turn lease if SessionDb is attached.
-    if let Some(ref db) = agent.db {
+    // 1. Acquire durable turn lease if SessionDb is attached (auto-released via RAII Drop).
+    let _lease_guard = if let Some(ref db) = agent.db {
         let acquired = db.acquire_turn_lease(&session_id, &lease_holder, TURN_LEASE_TTL)?;
         if !acquired {
             return Err(CoreError::LeaseBusy(session_id));
         }
-    }
+        Some(TurnLeaseGuard {
+            db: std::sync::Arc::clone(db),
+            session_id: session_id.clone(),
+            holder: lease_holder.clone(),
+        })
+    } else {
+        None
+    };
 
-    let result = run_conversation_inner(agent, user_input).await;
-
-    // Always release turn lease on exit.
-    if let Some(ref db) = agent.db {
-        let _ = db.release_turn_lease(&session_id, &lease_holder);
-    }
-
-    result
+    run_conversation_inner(agent, user_input).await
 }
 
 async fn run_conversation_inner(agent: &mut AIAgent, user_input: &str) -> CoreResult<TurnOutcome> {
@@ -425,9 +445,28 @@ async fn run_conversation_inner(agent: &mut AIAgent, user_input: &str) -> CoreRe
                     join_truncated_parts(&truncated_parts)
                 };
 
-                let cleaned = strip_leaked_xml_tools(&strip_think_blocks(&combined))
+                let mut cleaned = strip_leaked_xml_tools(&strip_think_blocks(&combined))
                     .trim()
                     .to_owned();
+
+                // Guard against empty visible content on reasoning-only or tool-only completions (Wave 3 Bug #5).
+                if cleaned.is_empty() {
+                    let had_reasoning = response
+                        .message
+                        .reasoning
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty())
+                        || response
+                            .message
+                            .reasoning_content
+                            .as_deref()
+                            .is_some_and(|s| !s.trim().is_empty());
+                    if tool_iterations > 0 {
+                        cleaned = "Completed the requested tool action(s).".to_string();
+                    } else if had_reasoning {
+                        cleaned = "I finished reasoning on your request, but the model did not return a final visible answer (try retrying or switching models).".to_string();
+                    }
+                }
 
                 let mut final_msg = response.message;
                 final_msg.content = if cleaned.is_empty() {

@@ -429,6 +429,14 @@ async fn handle_api_request(
             return;
         }
         if let Some(resp) = handle_dashboard_http(dash, &req.method, &path, &req.body).await {
+            // Hot-reload live gateway sessions when MEMORY.md/USER.md/SOUL.md or SKILL.md changes (Wave 3 Bug #9).
+            if req.method == "PUT"
+                && resp.status == 200
+                && (path == "/api/dashboard/memory" || path == "/api/dashboard/skills")
+                && let Some(ref gw) = state.config.gateway
+            {
+                gw.inbound.invalidate_sessions().await;
+            }
             let _ =
                 write_http_response(stream, resp.status, resp.content_type, &[], &resp.body).await;
             return;

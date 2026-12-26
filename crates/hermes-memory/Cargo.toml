@@ -15,6 +15,7 @@ default = []
 local-onnx = []
 
 [dependencies]
+hermes-os.workspace = true
 hermes-types.workspace = true
 
 async-trait.workspace = true

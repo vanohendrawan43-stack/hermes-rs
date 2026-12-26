@@ -248,7 +248,12 @@ impl PlatformAdapter for TelegramAdapter {
             .and_then(|m| m.get("parse_mode").and_then(Value::as_str))
             .unwrap_or("HTML");
 
-        let chunks = self.chunk_message(content);
+        let safe_content = if content.trim().is_empty() {
+            "(no response text)"
+        } else {
+            content
+        };
+        let chunks = self.chunk_message(safe_content);
         let mut last_msg_id = None;
 
         for chunk in chunks {

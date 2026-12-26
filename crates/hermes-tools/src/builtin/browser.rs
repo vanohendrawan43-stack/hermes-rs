@@ -46,6 +46,50 @@ impl BrowserCdpConfig {
             })
     }
 
+    /// Resolve an HTTP(S) Chrome DevTools URL (e.g. `http://127.0.0.1:9222`) into its
+    /// current `webSocketDebuggerUrl` via `GET <base>/json/version` (Wave 3 Bug #10).
+    pub async fn discover_ws_url(&self, raw_url: &str) -> std::result::Result<String, String> {
+        let trimmed = raw_url.trim();
+        if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+            return Ok(trimmed.to_string());
+        }
+        if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+            return Ok(trimmed.to_string());
+        }
+        let version_url = format!("{}/json/version", trimmed.trim_end_matches('/'));
+        let mut builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+        if trimmed.contains("127.0.0.1")
+            || trimmed.contains("localhost")
+            || trimmed.contains("[::1]")
+        {
+            builder = builder.no_proxy();
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("failed to build CDP HTTP client: {e}"))?;
+        let resp = client
+            .get(&version_url)
+            .send()
+            .await
+            .map_err(|e| format!("CDP discovery GET '{version_url}' failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "CDP discovery GET '{version_url}' returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let body: Value = resp
+            .json()
+            .await
+            .map_err(|e| format!("CDP discovery JSON parse failed: {e}"))?;
+        body.get("webSocketDebuggerUrl")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| {
+                format!("CDP discovery response at '{version_url}' missing 'webSocketDebuggerUrl'")
+            })
+    }
+
     /// Execute a single CDP JSON-RPC command over WebSocket and return the `result` payload.
     pub async fn send_command(
         &self,
@@ -53,10 +97,12 @@ impl BrowserCdpConfig {
         method: &str,
         params: Value,
     ) -> std::result::Result<Value, String> {
-        let (mut ws, _) = tokio::time::timeout(Duration::from_secs(15), connect_async(ws_url))
-            .await
-            .map_err(|_| format!("CDP WebSocket connect to '{ws_url}' timed out"))?
-            .map_err(|e| format!("CDP WebSocket connect failed: {e}"))?;
+        let resolved_ws = self.discover_ws_url(ws_url).await?;
+        let (mut ws, _) =
+            tokio::time::timeout(Duration::from_secs(15), connect_async(&resolved_ws))
+                .await
+                .map_err(|_| format!("CDP WebSocket connect to '{resolved_ws}' timed out"))?
+                .map_err(|e| format!("CDP WebSocket connect failed: {e}"))?;
 
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let req = json!({

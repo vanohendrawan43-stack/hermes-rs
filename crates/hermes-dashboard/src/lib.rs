@@ -56,6 +56,7 @@ pub struct DashboardState {
     pub budget_config: BudgetConfig,
     pub memory: Arc<Mutex<MemoryStore>>,
     pub skills_dir: PathBuf,
+    pub soul_path: PathBuf,
     pub cron_store: Option<Arc<dyn CronStore>>,
     pub telemetry: Arc<DashboardTelemetryHub>,
     pub approvals: Arc<DashboardApprovalQueue>,
@@ -72,15 +73,25 @@ impl DashboardState {
         let _ = ensure_budget_ledger_schema(&db);
         let telemetry = Arc::new(DashboardTelemetryHub::default());
         let approvals = Arc::new(DashboardApprovalQueue::new(Arc::clone(&telemetry)));
+        let soul_path = skills_dir
+            .parent()
+            .map(|p| p.join("SOUL.md"))
+            .unwrap_or_else(|| PathBuf::from("SOUL.md"));
         Self {
             db,
             budget_config,
             memory,
             skills_dir,
+            soul_path,
             cron_store,
             telemetry,
             approvals,
         }
+    }
+
+    pub fn with_soul_path(mut self, path: PathBuf) -> Self {
+        self.soul_path = path;
+        self
     }
 
     /// Aggregate daily, monthly, per-model, and per-session spend from `ext_budget_ledger`.
@@ -168,11 +179,13 @@ pub async fn handle_dashboard_http(
         )),
         ("GET", "/api/dashboard/memory") => {
             let mem = state.memory.lock();
+            let soul_content = std::fs::read_to_string(&state.soul_path).unwrap_or_default();
             Some(DashboardHttpResponse::json(
                 200,
                 &json!({
                     "memory_entries": mem.entries(MemoryTarget::Memory),
                     "user_entries": mem.entries(MemoryTarget::User),
+                    "soul_content": soul_content,
                 }),
             ))
         }
@@ -183,10 +196,10 @@ pub async fn handle_dashboard_http(
                     &json!({ "error": "invalid JSON" }),
                 ));
             };
-            let target = match val.get("target").and_then(Value::as_str) {
-                Some("user") => MemoryTarget::User,
-                _ => MemoryTarget::Memory,
-            };
+            let target_str = val
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("memory");
             let content = val.get("content").and_then(Value::as_str).unwrap_or("");
             if let Some(threat) = scan_memory_content(content) {
                 return Some(DashboardHttpResponse::json(
@@ -194,6 +207,22 @@ pub async fn handle_dashboard_http(
                     &json!({ "error": format!("blocked by threat scan: {threat}") }),
                 ));
             }
+            if target_str.eq_ignore_ascii_case("soul") {
+                return match atomic_write_text(&state.soul_path, content, ".soul.") {
+                    Ok(()) => Some(DashboardHttpResponse::json(
+                        200,
+                        &json!({ "ok": true, "target": "soul", "soul_content": content }),
+                    )),
+                    Err(e) => Some(DashboardHttpResponse::json(
+                        500,
+                        &json!({ "error": e.to_string() }),
+                    )),
+                };
+            }
+            let target = match target_str {
+                "user" => MemoryTarget::User,
+                _ => MemoryTarget::Memory,
+            };
             let mut mem = state.memory.lock();
             let existing = mem.entries(target).to_vec();
             let mut ops: Vec<MemoryOp> = existing

@@ -94,26 +94,44 @@ pub async fn execute_subcommand(
             .unwrap_or_default())
         }
         Commands::Model { args } => {
-            if let Some(new_model) = args.first().filter(|a| !a.starts_with('-')) {
-                if new_model == "list" {
+            let positional: Vec<&str> = args
+                .iter()
+                .map(String::as_str)
+                .filter(|a| !a.starts_with('-'))
+                .collect();
+            match positional.as_slice() {
+                [] | ["show"] | ["get"] => Ok(format!(
+                    "model={} provider={} base_url={}",
+                    cfg.model.default, cfg.model.provider, cfg.model.base_url
+                )),
+                ["list"] => {
                     let names: Vec<&str> = BUNDLED_PROVIDERS.iter().map(|p| p.name).collect();
-                    return Ok(format!(
+                    Ok(format!(
                         "Default model: {} (provider: {})\nBundled providers ({}): {}",
                         cfg.model.default,
                         cfg.model.provider,
                         names.len(),
                         names.join(", ")
-                    ));
+                    ))
                 }
-                cfg.model.default = new_model.clone();
-                cfg.save_to_path(&paths.config_path())
-                    .map_err(|e| e.to_string())?;
-                Ok(format!("Updated default model to '{}'", cfg.model.default))
-            } else {
-                Ok(format!(
-                    "model={} provider={} base_url={}",
-                    cfg.model.default, cfg.model.provider, cfg.model.base_url
-                ))
+                ["set"] => Err("Usage: hermes model set <model_name>".to_string()),
+                ["set", new_model, ..] | [new_model, ..] => {
+                    let trimmed = new_model.trim();
+                    if trimmed.is_empty()
+                        || matches!(
+                            trimmed.to_ascii_lowercase().as_str(),
+                            "set" | "get" | "show" | "list"
+                        )
+                    {
+                        return Err(format!(
+                            "invalid model name '{trimmed}' (usage: hermes model set <model_name>)"
+                        ));
+                    }
+                    cfg.model.default = trimmed.to_string();
+                    cfg.save_to_path(&paths.config_path())
+                        .map_err(|e| e.to_string())?;
+                    Ok(format!("Updated default model to '{}'", cfg.model.default))
+                }
             }
         }
         Commands::Config { args } => match args.first().map(String::as_str) {
@@ -395,25 +413,42 @@ pub async fn execute_subcommand(
                     }
                     let cron_store: Arc<dyn CronStore> =
                         Arc::new(FileCronStore::new(paths.cron_dir()));
-                    let dash_state = Arc::new(DashboardState::new(
-                        db,
-                        cfg.extensions.budget.clone(),
-                        Arc::new(Mutex::new(mem)),
-                        paths.skills_dir(),
-                        Some(cron_store),
-                    ));
+                    let dash_state = Arc::new(
+                        DashboardState::new(
+                            db,
+                            cfg.extensions.budget.clone(),
+                            Arc::new(Mutex::new(mem)),
+                            paths.skills_dir(),
+                            Some(cron_store),
+                        )
+                        .with_soul_path(paths.soul_md_path()),
+                    );
                     let telemetry_sink: Arc<dyn TelemetrySink> =
                         Arc::clone(&dash_state.telemetry) as Arc<dyn TelemetrySink>;
                     let approval_queue = Arc::clone(&dash_state.approvals);
 
-                    let factory = crate::agent_factory::production_agent_factory(
+                    let runner = Arc::new(GatewayRunner::new(paths.home(), "default"));
+                    let shared_mcp = crate::agent_factory::connect_shared_mcp(cfg).await;
+                    let inbound_for_notify = Arc::clone(&runner.inbound);
+                    let approval_notifier: crate::agent_factory::ApprovalNotifyCallback =
+                        Arc::new(move |session_key, title, detail| {
+                            inbound_for_notify.notify_pending_approval(
+                                &session_key,
+                                &title,
+                                &detail,
+                            );
+                        });
+
+                    let factory = crate::agent_factory::production_agent_factory_full(
                         paths.clone(),
                         "gateway",
                         Some(Arc::clone(&telemetry_sink)),
                         Some(approval_queue),
+                        Some(approval_notifier),
+                        Some(Arc::clone(&shared_mcp)),
+                        None,
                     );
 
-                    let runner = Arc::new(GatewayRunner::new(paths.home(), "default"));
                     runner.configure_inbound(factory.clone(), Some(telemetry_sink), &env_map);
 
                     let cron = Arc::new(CronRunner::new(paths.cron_dir(), factory.clone())?);
@@ -631,6 +666,7 @@ pub async fn execute_subcommand(
                         if let Some(ref mut t) = tray_ctrl {
                             let _ = t.update_status(hermes_os::TrayStatus::Stopped, 0);
                         }
+                        shared_mcp.shutdown_all().await;
                         runner.shutdown().await;
                         return Ok(serde_json::to_string_pretty(&json!({
                             "status": "started_once",
@@ -659,6 +695,7 @@ pub async fn execute_subcommand(
                     if let Some(ref mut t) = tray_ctrl {
                         let _ = t.update_status(hermes_os::TrayStatus::Stopped, 0);
                     }
+                    shared_mcp.shutdown_all().await;
                     runner.shutdown().await;
                     Ok(format!("Gateway stopped cleanly (endpoint: {endpoint})"))
                 }
@@ -809,6 +846,8 @@ pub async fn execute_subcommand(
                             yolo: false,
                             telemetry: None,
                             approval_queue: None,
+                            approval_notifier: None,
+                            shared_mcp: None,
                             prompter_override: None,
                             desktop_bridge: None,
                             skill_filter: None,
@@ -1217,6 +1256,8 @@ pub async fn execute_subcommand(
                             yolo: false,
                             telemetry: None,
                             approval_queue: None,
+                            approval_notifier: None,
+                            shared_mcp: None,
                             prompter_override: None,
                             desktop_bridge: None,
                             skill_filter: None,

@@ -62,13 +62,22 @@
     <pre id="budgetDetails">Loading...</pre>
   </section>
   <section id="tab-memory" class="card hidden">
-    <h3>Memory Editor (MEMORY.md / USER.md)</h3>
-    <p class="muted">MEMORY.md</p>
-    <textarea id="memText" rows="8"></textarea>
-    <div class="row"><button class="btn" onclick="saveMemory('memory')">Save MEMORY.md</button></div>
-    <p class="muted" style="margin-top:16px;">USER.md</p>
-    <textarea id="userText" rows="6"></textarea>
-    <div class="row"><button class="btn" onclick="saveMemory('user')">Save USER.md</button></div>
+    <h3>Memory &amp; Persona Editor (MEMORY.md / USER.md / SOUL.md)</h3>
+    <p class="muted">MEMORY.md (separate entries with <code>§</code> on its own line)</p>
+    <textarea id="memText" rows="7"></textarea>
+    <div class="row">
+      <button class="btn" onclick="saveMemory('memory')">Save MEMORY.md</button>
+      <button class="btn" style="background:#232d42;color:var(--text);" onclick="appendEntry('memText')">+ Add Entry</button>
+    </div>
+    <p class="muted" style="margin-top:16px;">USER.md (separate entries with <code>§</code> on its own line)</p>
+    <textarea id="userText" rows="5"></textarea>
+    <div class="row">
+      <button class="btn" onclick="saveMemory('user')">Save USER.md</button>
+      <button class="btn" style="background:#232d42;color:var(--text);" onclick="appendEntry('userText')">+ Add Entry</button>
+    </div>
+    <p class="muted" style="margin-top:16px;">SOUL.md (Persona &amp; Identity)</p>
+    <textarea id="soulText" rows="6" placeholder="Define Hermes persona, tone, and principles..."></textarea>
+    <div class="row"><button class="btn" onclick="saveMemory('soul')">Save SOUL.md</button></div>
   </section>
   <section id="tab-skills" class="card hidden">
     <h3>Skills Editor</h3>
@@ -156,17 +165,25 @@
       const d = await apiFetch('/api/dashboard/memory', { headers: authHeaders() });
       document.getElementById('memText').value = (d.memory_entries || []).join('\n§\n');
       document.getElementById('userText').value = (d.user_entries || []).join('\n§\n');
+      document.getElementById('soulText').value = d.soul_content || '';
     } catch (_) {}
   }
+  function appendEntry(textareaId) {
+    const el = document.getElementById(textareaId);
+    const cur = el.value.trim();
+    el.value = cur ? (cur + '\n§\n') : '';
+    el.focus();
+  }
   async function saveMemory(target) {
-    const content = document.getElementById(target === 'memory' ? 'memText' : 'userText').value;
+    const id = target === 'memory' ? 'memText' : (target === 'user' ? 'userText' : 'soulText');
+    const content = document.getElementById(id).value;
     try {
       await apiFetch('/api/dashboard/memory', {
         method: 'PUT',
         headers: authHeaders(),
         body: JSON.stringify({ target, content })
       });
-      showBanner('Saved ' + target.toUpperCase() + '.md successfully.', false);
+      showBanner('Saved ' + target.toUpperCase() + '.md (live sessions refreshed).', false);
       await loadMemory();
     } catch (_) {
       // Preserve user textarea content on 400/401/500 error!

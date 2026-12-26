@@ -53,6 +53,9 @@ impl TokenLock {
     }
 }
 
+/// Active outbound route `(adapter, chat_id)` for an in-flight session.
+pub type ActiveRoute = (Arc<dyn PlatformAdapter>, String);
+
 /// Shared inbound runtime state cloned into spawned polling & webhook tasks.
 pub struct InboundRuntime {
     pub guard: Arc<TwoStageMessageGuard>,
@@ -64,6 +67,8 @@ pub struct InboundRuntime {
     pub agent_factory: Mutex<Option<GatewayAgentFactory>>,
     pub telemetry: Mutex<Option<Arc<dyn TelemetrySink>>>,
     pub sessions: AsyncMutex<BTreeMap<String, Arc<AsyncMutex<AIAgent>>>>,
+    pub interrupts: Mutex<BTreeMap<String, Arc<hermes_core::interrupt::InterruptController>>>,
+    pub active_routes: Mutex<BTreeMap<String, ActiveRoute>>,
 }
 
 impl InboundRuntime {
@@ -78,6 +83,44 @@ impl InboundRuntime {
             agent_factory: Mutex::new(None),
             telemetry: Mutex::new(None),
             sessions: AsyncMutex::new(BTreeMap::new()),
+            interrupts: Mutex::new(BTreeMap::new()),
+            active_routes: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Clear cached in-memory `AIAgent` sessions so the next turn picks up updated
+    /// `MEMORY.md` / `USER.md` / `SOUL.md` / `SKILL.md` from disk (Wave 3 Bug #9).
+    pub async fn invalidate_sessions(&self) {
+        self.sessions.lock().await.clear();
+        log_stderr(
+            "INFO",
+            "gateway",
+            "invalidated cached gateway sessions after Dashboard memory/skills update",
+        );
+    }
+
+    /// Notify the originating chat platform (e.g. Telegram) that a pending approval was queued
+    /// in the Web Dashboard (Wave 3 Bug #7).
+    pub fn notify_pending_approval(&self, session_key: &str, title: &str, detail: &str) {
+        let route = self.active_routes.lock().get(session_key).cloned();
+        if let Some((adapter, chat_id)) = route {
+            let summary: String = format!("{title}: {detail}").chars().take(180).collect();
+            let msg = format!(
+                "⚠️ Menunggu persetujuan untuk aksi: {summary}\nSilakan klik Approve/Deny di Dashboard (/dashboard -> Cron & Approvals)."
+            );
+            tokio::spawn(async move {
+                if let Err(e) = adapter.send(&chat_id, &msg, None).await {
+                    log_stderr(
+                        "WARN",
+                        "gateway",
+                        &format!(
+                            "failed to send approval notice on {}: {}",
+                            adapter.platform().as_str(),
+                            sanitize_error_text(&e)
+                        ),
+                    );
+                }
+            });
         }
     }
 
@@ -181,8 +224,45 @@ impl InboundRuntime {
         }
 
         let session_key = build_session_key(&event.source, false, false, Some(profile));
+        let trimmed_cmd = event.text.trim();
+        let cmd_token = trimmed_cmd
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+
+        // Fast-path `/stop` BEFORE acquiring `session_lock` so an in-flight LLM/tool turn
+        // is cancelled immediately via `InterruptController` (Wave 3 Bug #6).
+        if cmd_token == "/stop" {
+            let intr = self.interrupts.lock().get(&session_key).cloned();
+            let reply = if let Some(controller) = intr {
+                controller.interrupt(Some("chat:/stop"), false).await;
+                "⏹️ Stopped the active turn."
+            } else {
+                "ℹ️ No active turn is currently running for this chat."
+            };
+            let _ = adapter.send(chat_id, reply, None).await;
+            return;
+        }
+
         let session_lock = self.guard.session_lock(&session_key);
         let _turn_guard = session_lock.lock().await;
+
+        // Fast-path `/new` or `/reset` to clear conversation context for this chat (Wave 3 Bug #6).
+        if cmd_token == "/new" || cmd_token == "/reset" {
+            if let Some(existing) = self.sessions.lock().await.remove(&session_key) {
+                let mut guard = existing.lock().await;
+                guard.messages.clear();
+            }
+            self.interrupts.lock().remove(&session_key);
+            let _ = adapter
+                .send(chat_id, "✨ Started a fresh conversation session.", None)
+                .await;
+            return;
+        }
 
         // Bot Mode anti-loop / hop-limit guard (`bots/dm_chain.py`).
         let bot_author = user_id.and_then(|uid| {
@@ -237,7 +317,25 @@ impl InboundRuntime {
             );
         }
 
+        // Keep typing indicator alive every 4s while LLM/tools are running (Wave 3 Bug #6).
+        let typing_cancel = CancellationToken::new();
+        let typing_cancel_bg = typing_cancel.clone();
+        let typing_adapter = Arc::clone(&adapter);
+        let typing_chat = chat_id.to_string();
+        let typing_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = typing_cancel_bg.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(4)) => {
+                        let _ = typing_adapter.send_typing(&typing_chat).await;
+                    }
+                }
+            }
+        });
+
         let Some(factory) = self.agent_factory.lock().clone() else {
+            typing_cancel.cancel();
+            typing_task.abort();
             log_stderr(
                 "ERROR",
                 "gateway",
@@ -260,11 +358,16 @@ impl InboundRuntime {
             } else {
                 match factory(&session_key, None) {
                     Ok(agent) => {
+                        self.interrupts
+                            .lock()
+                            .insert(session_key.clone(), Arc::clone(&agent.interrupts));
                         let arc = Arc::new(AsyncMutex::new(agent));
                         map.insert(session_key.clone(), Arc::clone(&arc));
                         arc
                     }
                     Err(e) => {
+                        typing_cancel.cancel();
+                        typing_task.abort();
                         let safe = sanitize_error_text(&e);
                         log_stderr(
                             "ERROR",
@@ -283,6 +386,11 @@ impl InboundRuntime {
                 }
             }
         };
+
+        self.active_routes.lock().insert(
+            session_key.clone(),
+            (Arc::clone(&adapter), chat_id.to_string()),
+        );
 
         let mut agent = agent_arc.lock().await;
         let reply_text = match agent.run_conversation(&event.text).await {
@@ -304,6 +412,9 @@ impl InboundRuntime {
             }
         };
         drop(agent);
+        self.active_routes.lock().remove(&session_key);
+        typing_cancel.cancel();
+        typing_task.abort();
 
         let reply_meta = event.source.thread_id.as_ref().map(|tid| {
             serde_json::json!({
@@ -570,6 +681,23 @@ impl GatewayRunner {
     /// Start the local control IPC server, connect all registered adapters, and spawn live
     /// inbound polling/WS/TCP loops for every polling adapter when `agent_factory` is configured.
     pub async fn start(&self) -> Result<String, String> {
+        // Clean up any stale or dead-PID turn leases left behind by a prior crash (Wave 3 Bug #1).
+        let state_db = self.home.join("state.db");
+        if state_db.exists()
+            && let Ok(db) = hermes_memory::sqlite::SessionDb::open(
+                &state_db,
+                &hermes_types::config::DatabaseConfig::default(),
+            )
+            && let Ok(cleaned) = db.cleanup_stale_turn_leases()
+            && cleaned > 0
+        {
+            log_stderr(
+                "INFO",
+                "gateway",
+                &format!("cleaned up {cleaned} stale turn lease(s) on startup"),
+            );
+        }
+
         let profiles: Vec<String> = self.served_profiles.iter().cloned().collect();
         let handler = default_control_handler(self.primary_profile.clone(), profiles);
         let server = ControlIpcServer::start(&self.home, handler).await?;
@@ -620,13 +748,14 @@ impl GatewayRunner {
                             Ok(events) => {
                                 backoff_secs = 1;
                                 for ev in events {
-                                    inbound
-                                        .dispatch_event(
-                                            &poll_profile,
-                                            Arc::clone(&poll_adapter),
-                                            ev,
-                                        )
-                                        .await;
+                                    // Spawn concurrently so the polling loop never blocks on slow
+                                    // LLM turns and `/stop` is processed immediately (Wave 3 Bug #6).
+                                    let inb = Arc::clone(&inbound);
+                                    let prof = poll_profile.clone();
+                                    let adp = Arc::clone(&poll_adapter);
+                                    tokio::spawn(async move {
+                                        inb.dispatch_event(&prof, adp, ev).await;
+                                    });
                                 }
                                 // Brief yield between polls for non-long-poll adapters
                                 if poll_adapter.platform() != Platform::Telegram

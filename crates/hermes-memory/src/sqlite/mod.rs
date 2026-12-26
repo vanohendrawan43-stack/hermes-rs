@@ -286,7 +286,7 @@ impl SessionDb {
                 None
             };
             conn.execute(
-                "INSERT INTO sessions(
+                "INSERT OR IGNORE INTO sessions(
                     id, source, created_source, user_id, session_key, model,
                     system_prompt_hash, parent_session_id, started_at, last_activity_at
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
@@ -612,6 +612,37 @@ impl SessionDb {
         })
     }
 
+    /// Remove expired turn leases and leases held by dead `hermes-rs-<pid>` processes.
+    pub fn cleanup_stale_turn_leases(&self) -> MemoryResult<usize> {
+        let now = unix_now();
+        self.with_write_tx(|conn| {
+            let mut removed = conn.execute(
+                "DELETE FROM session_turn_leases WHERE expires_at <= ?1",
+                params![now],
+            )?;
+            let mut stmt =
+                conn.prepare("SELECT conversation_id, holder FROM session_turn_leases")?;
+            let rows: Vec<(String, String)> = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(stmt);
+
+            for (conv_id, holder) in rows {
+                if let Some(pid_str) = holder.strip_prefix("hermes-rs-")
+                    && let Ok(pid) = pid_str.parse::<u32>()
+                    && pid != std::process::id()
+                    && !hermes_os::is_pid_alive(pid)
+                {
+                    removed += conn.execute(
+                        "DELETE FROM session_turn_leases WHERE conversation_id = ?1 AND holder = ?2",
+                        params![conv_id, holder],
+                    )?;
+                }
+            }
+            Ok(removed)
+        })
+    }
+
     /// Acquire a durable cross-process turn lease (`session_turn_leases`).
     pub fn acquire_turn_lease(
         &self,
@@ -619,6 +650,7 @@ impl SessionDb {
         holder: &str,
         ttl: Duration,
     ) -> MemoryResult<bool> {
+        let _ = self.cleanup_stale_turn_leases();
         let now = unix_now();
         let expires_at = now + ttl.as_secs_f64();
         self.with_write_tx(|conn| {

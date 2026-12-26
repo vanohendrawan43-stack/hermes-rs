@@ -236,9 +236,14 @@ impl TerminalBackend for LocalBackend {
             c
         };
         cmd.current_dir(&effective_cwd)
+            .kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let child = cmd.spawn()?;
         Ok(self.processes.register(command.to_owned(), child))

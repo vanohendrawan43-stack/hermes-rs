@@ -1732,6 +1732,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "flate2",
+ "hermes-os",
  "hermes-types",
  "hex",
  "parking_lot",
