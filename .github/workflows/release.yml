@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v2.0.0)"
+        description: "Release tag (e.g. v2.1.0-rs)"
         required: true
-        default: "v2.0.0"
+        default: "v2.1.0-rs"
 
 permissions:
   contents: write
@@ -37,8 +37,10 @@ jobs:
           $tag = "${{ github.event.inputs.tag }}"
           if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "${{ github.ref_name }}" }
           $ver = $tag.TrimStart('v')
+          $msiVer = ($ver -split '-')[0]
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "version=$ver" >> $env:GITHUB_OUTPUT
+          "msi_version=$msiVer" >> $env:GITHUB_OUTPUT
 
       - name: Build release binaries
         run: cargo build --workspace --release --target x86_64-pc-windows-msvc
@@ -46,7 +48,7 @@ jobs:
       - name: Copy target binaries for packaging
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path target/release, dist | Out-Null
+          New-Item -ItemType Directory -Force -Path target/release, target/installers, dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/hermes*.exe target/release/ -Force
 
       - name: Package portable .zip
@@ -59,13 +61,41 @@ jobs:
         shell: pwsh
         run: |
           iscc "/DAppVersion=${{ steps.meta.outputs.version }}" packaging/windows/hermes-rs.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/installers/hermes-rs-*.exe dist/ -Force
 
-      - name: Install cargo-wix and build .msi installer
+      - name: Install WiX Toolset v3 and build .msi installer
         shell: pwsh
         run: |
-          cargo install cargo-wix --locked
-          cargo wix -p hermes-cli --no-build --nocapture --output "dist/hermes-rs-${{ steps.meta.outputs.version }}-x64.msi"
+          $wixBin = $null
+          foreach ($candidate in @(
+            "${env:ProgramFiles(x86)}\WiX Toolset v3.14\bin",
+            "${env:ProgramFiles(x86)}\WiX Toolset v3.11\bin",
+            "$env:WIX\bin"
+          )) {
+            if ($candidate -and (Test-Path (Join-Path $candidate "candle.exe"))) {
+              $wixBin = $candidate
+              break
+            }
+          }
+          if (-not $wixBin) {
+            choco install wixtoolset --no-progress -y
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $found = Get-ChildItem "${env:ProgramFiles(x86)}\WiX Toolset*\bin\candle.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+            if (-not $found) { throw "WiX Toolset v3 candle.exe not found after install" }
+            $wixBin = $found.DirectoryName
+          }
+          Write-Host "Using WiX bin: $wixBin"
+          & (Join-Path $wixBin "candle.exe") -nologo -arch x64 `
+            "-dVersion=${{ steps.meta.outputs.msi_version }}" `
+            "-dCargoTargetBinDir=target\release" `
+            -out "target\installers\hermes-rs.wixobj" `
+            packaging\windows\main.wxs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & (Join-Path $wixBin "light.exe") -nologo -ext WixUIExtension -sval `
+            -out "dist\hermes-rs-${{ steps.meta.outputs.version }}-x64.msi" `
+            "target\installers\hermes-rs.wixobj"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
@@ -98,16 +128,41 @@ jobs:
 
       - name: Package .tar.gz and .deb (amd64)
         run: |
-          mkdir -p dist target/release
-          cp target/x86_64-unknown-linux-gnu/release/hermes \
-             target/x86_64-unknown-linux-gnu/release/hermes-acp \
-             target/x86_64-unknown-linux-gnu/release/hermes-batch \
-             target/x86_64-unknown-linux-gnu/release/hermes-compress \
-             target/release/
+          set -euo pipefail
+          BIN_DIR="target/x86_64-unknown-linux-gnu/release"
+          mkdir -p dist
           tar -czf "dist/hermes-rs-${{ steps.meta.outputs.tag }}-x86_64-unknown-linux-gnu.tar.gz" \
-            -C target/release hermes hermes-acp hermes-batch hermes-compress
-          cargo install cargo-deb --locked
-          cargo deb -p hermes-cli --no-build --output "dist/hermes-rs_${{ steps.meta.outputs.version }}_amd64.deb"
+            -C "$BIN_DIR" hermes hermes-acp hermes-batch hermes-compress
+
+          PKG_DIR="target/deb-amd64"
+          rm -rf "$PKG_DIR"
+          mkdir -p "$PKG_DIR/DEBIAN" \
+                   "$PKG_DIR/usr/bin" \
+                   "$PKG_DIR/usr/lib/systemd/user" \
+                   "$PKG_DIR/usr/share/doc/hermes-rs"
+          install -m 0755 "$BIN_DIR/hermes" "$PKG_DIR/usr/bin/hermes"
+          install -m 0755 "$BIN_DIR/hermes-acp" "$PKG_DIR/usr/bin/hermes-acp"
+          install -m 0644 packaging/deb/hermes-gateway.service "$PKG_DIR/usr/lib/systemd/user/hermes-gateway.service"
+          install -m 0644 packaging/deb/config.yaml.example "$PKG_DIR/usr/share/doc/hermes-rs/config.yaml.example"
+          install -m 0755 packaging/deb/scripts/postinst "$PKG_DIR/DEBIAN/postinst"
+          install -m 0755 packaging/deb/scripts/prerm "$PKG_DIR/DEBIAN/prerm"
+          cat > "$PKG_DIR/DEBIAN/control" <<EOF
+          Package: hermes-rs
+          Version: ${{ steps.meta.outputs.version }}
+          Section: utils
+          Priority: optional
+          Architecture: amd64
+          Depends: libc6
+          Maintainer: Hermes-RS Contributors <sulham321@gmail.com>
+          Description: Native Rust 1:1 port and v2 extension suite of Hermes Agent
+           Includes interactive TUI, embedded Web Dashboard, MCP client,
+           WASM plugin sandbox, multi-platform gateway daemon, and offline voice pipeline.
+          EOF
+          sed -i 's/^          //' "$PKG_DIR/DEBIAN/control"
+          DEB_OUT="dist/hermes-rs_${{ steps.meta.outputs.version }}_amd64.deb"
+          dpkg-deb --root-owner-group --build "$PKG_DIR" "$DEB_OUT"
+          dpkg-deb --info "$DEB_OUT"
+          dpkg-deb --contents "$DEB_OUT"
 
       - name: Upload Linux x86_64 artifacts
         uses: actions/upload-artifact@v4
@@ -130,7 +185,7 @@ jobs:
       - name: Install Zig and cargo-zigbuild
         run: |
           pip3 install ziglang
-          cargo install cargo-zigbuild cargo-deb --locked
+          cargo install cargo-zigbuild --locked
 
       - name: Determine release version
         id: meta
@@ -145,16 +200,41 @@ jobs:
 
       - name: Package .tar.gz and .deb (arm64)
         run: |
-          mkdir -p dist target/release
-          cp target/aarch64-unknown-linux-gnu/release/hermes \
-             target/aarch64-unknown-linux-gnu/release/hermes-acp \
-             target/aarch64-unknown-linux-gnu/release/hermes-batch \
-             target/aarch64-unknown-linux-gnu/release/hermes-compress \
-             target/release/
+          set -euo pipefail
+          BIN_DIR="target/aarch64-unknown-linux-gnu/release"
+          mkdir -p dist
           tar -czf "dist/hermes-rs-${{ steps.meta.outputs.tag }}-aarch64-unknown-linux-gnu.tar.gz" \
-            -C target/release hermes hermes-acp hermes-batch hermes-compress
-          cargo deb -p hermes-cli --no-build --target aarch64-unknown-linux-gnu \
-            --output "dist/hermes-rs_${{ steps.meta.outputs.version }}_arm64.deb"
+            -C "$BIN_DIR" hermes hermes-acp hermes-batch hermes-compress
+
+          PKG_DIR="target/deb-arm64"
+          rm -rf "$PKG_DIR"
+          mkdir -p "$PKG_DIR/DEBIAN" \
+                   "$PKG_DIR/usr/bin" \
+                   "$PKG_DIR/usr/lib/systemd/user" \
+                   "$PKG_DIR/usr/share/doc/hermes-rs"
+          install -m 0755 "$BIN_DIR/hermes" "$PKG_DIR/usr/bin/hermes"
+          install -m 0755 "$BIN_DIR/hermes-acp" "$PKG_DIR/usr/bin/hermes-acp"
+          install -m 0644 packaging/deb/hermes-gateway.service "$PKG_DIR/usr/lib/systemd/user/hermes-gateway.service"
+          install -m 0644 packaging/deb/config.yaml.example "$PKG_DIR/usr/share/doc/hermes-rs/config.yaml.example"
+          install -m 0755 packaging/deb/scripts/postinst "$PKG_DIR/DEBIAN/postinst"
+          install -m 0755 packaging/deb/scripts/prerm "$PKG_DIR/DEBIAN/prerm"
+          cat > "$PKG_DIR/DEBIAN/control" <<EOF
+          Package: hermes-rs
+          Version: ${{ steps.meta.outputs.version }}
+          Section: utils
+          Priority: optional
+          Architecture: arm64
+          Depends: libc6
+          Maintainer: Hermes-RS Contributors <sulham321@gmail.com>
+          Description: Native Rust 1:1 port and v2 extension suite of Hermes Agent
+           Includes interactive TUI, embedded Web Dashboard, MCP client,
+           WASM plugin sandbox, multi-platform gateway daemon, and offline voice pipeline.
+          EOF
+          sed -i 's/^          //' "$PKG_DIR/DEBIAN/control"
+          DEB_OUT="dist/hermes-rs_${{ steps.meta.outputs.version }}_arm64.deb"
+          dpkg-deb --root-owner-group --build "$PKG_DIR" "$DEB_OUT"
+          dpkg-deb --info "$DEB_OUT"
+          dpkg-deb --contents "$DEB_OUT"
 
       - name: Upload Linux ARM64 artifacts
         uses: actions/upload-artifact@v4
@@ -164,7 +244,7 @@ jobs:
 
   build-macos-arm64:
     name: macOS Apple Silicon (.tar.gz)
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

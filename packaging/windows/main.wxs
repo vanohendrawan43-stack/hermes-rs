@@ -38,6 +38,7 @@
         <Directory Id="APPLICATIONFOLDER" Name="Hermes-RS">
           <Directory Id="BinDir" Name="bin">
             <Component Id="PathEnv" Guid="1A2B3C4D-5E6F-4A7B-8C9D-0E1F2A3B4C5D" Win64="yes">
+              <CreateFolder />
               <Environment
                 Id="HermesPath"
                 Name="PATH"

@@ -71,7 +71,7 @@ maintainer = "NousResearch / Hermes-RS Contributors <maintainers@nousresearch.co
 copyright = "2026, NousResearch / Hermes-RS Contributors"
 section = "utils"
 priority = "optional"
-depends = "$auto"
+depends = "libc6"
 extended-description = """\
 Hermes-RS is a native Rust 1:1 port and v2 extension suite of NousResearch/hermes-agent,
 including interactive TUI, embedded Web Dashboard, MCP client, WASM plugin sandbox,
@@ -82,4 +82,4 @@ assets = [
     ["packaging/deb/hermes-gateway.service", "usr/lib/systemd/user/hermes-gateway.service", "644"],
     ["packaging/deb/config.yaml.example", "usr/share/doc/hermes-rs/config.yaml.example", "644"],
 ]
-maintainer-scripts = "../../packaging/deb"
+maintainer-scripts = "../../packaging/deb/scripts"

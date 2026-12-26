@@ -1,0 +1,17 @@
+#!/bin/sh
+set -e
+
+case "$1" in
+    configure)
+        echo "hermes-rs installed successfully."
+        echo "  - CLI: /usr/bin/hermes"
+        echo "  - ACP: /usr/bin/hermes-acp"
+        echo "  - Example config: /usr/share/doc/hermes-rs/config.yaml.example"
+        echo "  - To enable background gateway for your user:"
+        echo "      systemctl --user daemon-reload"
+        echo "      systemctl --user enable --now hermes-gateway.service"
+        echo "      sudo loginctl enable-linger \"\$USER\""
+        ;;
+esac
+
+exit 0
