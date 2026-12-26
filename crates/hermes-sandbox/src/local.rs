@@ -118,6 +118,12 @@ impl TerminalBackend for LocalBackend {
             } else {
                 Stdio::null()
             });
+        // On Unix, isolate the child in its own process group (`pgid == child_pid`) so
+        // `ProcessSandboxGuard::terminate()` targeting `-<child_pid>` never signals `hermes`.
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         // Apply persistent env snapshot + per-call env overrides.
         {
@@ -131,7 +137,7 @@ impl TerminalBackend for LocalBackend {
         }
 
         let mut child = cmd.spawn()?;
-        let sandbox_guard = if self.os_sandbox_enabled {
+        let mut sandbox_guard = if self.os_sandbox_enabled {
             child.id().and_then(|pid| {
                 hermes_os::ProcessSandboxGuard::attach_pid(pid, &self.os_limits).ok()
             })
@@ -176,6 +182,9 @@ impl TerminalBackend for LocalBackend {
         };
 
         let out = io_res?;
+        if let Some(ref mut g) = sandbox_guard {
+            g.disarm();
+        }
         let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&out.stderr);
         if !stderr.is_empty() {

@@ -159,6 +159,11 @@ mod platform {
             }
             Ok(())
         }
+
+        /// Prevent `Drop` from terminating the job (used after normal child completion).
+        pub fn disarm(&mut self) {
+            self.kill_on_close = false;
+        }
     }
 
     impl Drop for ProcessSandboxGuard {
@@ -220,13 +225,25 @@ mod platform {
         }
 
         pub fn terminate(&self) -> OsResult<()> {
+            // Never signal init (1), process group 0 (self), or our own PID.
+            if self.pid <= 1 || self.pid == std::process::id() {
+                return Ok(());
+            }
             let neg = format!("-{}", self.pid);
-            let _ = Command::new("kill").args(["-TERM", &neg]).status();
-            let _ = Command::new("kill").args(["-KILL", &neg]).status();
+            let pid_str = self.pid.to_string();
+            // Always pass `--` before negative PGID so procps-ng `kill` never parses
+            // `-<pid>` as an option flag and accidentally signals the caller's process group.
+            let _ = Command::new("kill").args(["-TERM", "--", &neg]).status();
+            let _ = Command::new("kill").args(["-KILL", "--", &neg]).status();
             let _ = Command::new("kill")
-                .args(["-KILL", &self.pid.to_string()])
+                .args(["-KILL", "--", &pid_str])
                 .status();
             Ok(())
+        }
+
+        /// Prevent `Drop` from running `kill` (used after normal child completion).
+        pub fn disarm(&mut self) {
+            self.kill_on_close = false;
         }
     }
 
