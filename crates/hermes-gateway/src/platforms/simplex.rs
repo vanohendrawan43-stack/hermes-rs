@@ -132,6 +132,26 @@ impl PlatformAdapter for SimplexAdapter {
         8000
     }
 
+    fn is_polling_adapter(&self) -> bool {
+        true
+    }
+
+    async fn poll_inbound(&self, _timeout_secs: u64) -> Result<Vec<MessageEvent>, String> {
+        let mut rx_guard = self.ws_rx.lock().await;
+        let rx = rx_guard
+            .as_mut()
+            .ok_or_else(|| "SimpleX WS not connected".to_string())?;
+        while let Some(Ok(msg)) = rx.next().await {
+            if let WsMessage::Text(txt) = msg
+                && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                && let Some(ev) = Self::parse_inbound_event(&val)
+            {
+                return Ok(vec![ev]);
+            }
+        }
+        Ok(Vec::new())
+    }
+
     async fn connect(&self) -> Result<(), String> {
         let (ws, _) = connect_async(&self.ws_url)
             .await

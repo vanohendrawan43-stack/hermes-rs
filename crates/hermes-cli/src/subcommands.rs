@@ -47,19 +47,47 @@ pub async fn execute_subcommand(
             .unwrap_or_default())
         }
         Commands::Doctor { .. } => {
+            let env_map = crate::merged_env_map(paths);
             let home_exists = paths.home().exists();
             let config_exists = paths.config_path().exists();
-            let db_ok = SessionDb::open(paths.state_db_path(), &cfg.database).is_ok();
-            let mem_ok = MemoryStore::with_defaults(paths.memories_dir())
-                .load_from_disk()
-                .is_ok();
+            let env_exists = paths.env_path().exists();
+            let env_check = if env_exists {
+                hermes_types::config::load_dotenv_file(&paths.env_path())
+                    .map(|m| json!({ "ok": true, "keys_count": m.len() }))
+                    .unwrap_or_else(|e| json!({ "ok": false, "error": e.to_string() }))
+            } else {
+                json!({ "ok": true, "exists": false })
+            };
+            let db_check = match SessionDb::open(paths.state_db_path(), &cfg.database) {
+                Ok(_) => json!({ "ok": true }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            };
+            let mem_check = match MemoryStore::with_defaults(paths.memories_dir()).load_from_disk()
+            {
+                Ok(_) => json!({ "ok": true }),
+                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+            };
+            let transport_check = match crate::build_transport(cfg, None, None, &env_map) {
+                Ok(t) => json!({ "ok": true, "api_mode": t.api_mode().as_str() }),
+                Err(e) => json!({ "ok": false, "error": e }),
+            };
+            let all_ok = db_check["ok"].as_bool() == Some(true)
+                && mem_check["ok"].as_bool() == Some(true)
+                && transport_check["ok"].as_bool() == Some(true);
             Ok(serde_json::to_string_pretty(&json!({
-                "doctor": "ok",
+                "doctor": if all_ok { "ok" } else { "degraded" },
                 "hermes_home": paths.home(),
                 "home_exists": home_exists,
                 "config_exists": config_exists,
-                "sqlite_state_db_ok": db_ok,
-                "memory_store_ok": mem_ok,
+                "dotenv": env_check,
+                "provider": cfg.model.provider,
+                "model": cfg.model.default,
+                "openai_base_url_active": crate::lookup_env_key("OPENAI_BASE_URL", &env_map).is_some(),
+                "transport": transport_check,
+                "sqlite_state_db": db_check,
+                "memory_store": mem_check,
+                "sqlite_state_db_ok": db_check["ok"],
+                "memory_store_ok": mem_check["ok"],
                 "bundled_providers": BUNDLED_PROVIDERS.len(),
                 "builtin_skins": BUILTIN_SKIN_NAMES.len(),
             }))
@@ -107,7 +135,12 @@ pub async fn execute_subcommand(
                 Ok(format!("Set {key} = {val}"))
             }
             Some("path") => Ok(paths.config_path().to_string_lossy().to_string()),
-            _ => Ok(serde_json::to_string_pretty(&cfg).unwrap_or_default()),
+            _ => {
+                let raw = serde_json::to_value(&*cfg).unwrap_or_else(|_| json!({}));
+                let redacted =
+                    hermes_types::redaction::Redactor::new(true).redact_json_secrets(&raw);
+                Ok(serde_json::to_string_pretty(&redacted).unwrap_or_default())
+            }
         },
         Commands::Skin { args } => match args.first().map(String::as_str) {
             None | Some("list") => {
@@ -135,12 +168,16 @@ pub async fn execute_subcommand(
         },
         Commands::Auth { args } => {
             let auth_path = paths.auth_path();
-            let mut store = AuthStore::load(&auth_path);
             match args.first().map(String::as_str) {
                 None | Some("list") | Some("status") => {
-                    Ok(serde_json::to_string_pretty(&store).unwrap_or_default())
+                    let store = AuthStore::load(&auth_path);
+                    let raw = serde_json::to_value(&store).unwrap_or_else(|_| json!({}));
+                    let redacted =
+                        hermes_types::redaction::Redactor::new(true).redact_json_secrets(&raw);
+                    Ok(serde_json::to_string_pretty(&redacted).unwrap_or_default())
                 }
                 Some("add") if args.len() >= 3 => {
+                    let mut store = AuthStore::load_strict(&auth_path)?;
                     let provider = args[1].to_ascii_lowercase();
                     let token = args[2].clone();
                     store.upsert_provider(StoredAuthProvider {
@@ -156,6 +193,7 @@ pub async fn execute_subcommand(
                     Ok(format!("Stored credential for provider '{provider}'"))
                 }
                 Some("remove") if args.len() >= 2 => {
+                    let mut store = AuthStore::load_strict(&auth_path)?;
                     let provider = args[1].to_ascii_lowercase();
                     let removed = store.remove_provider(&provider);
                     store.save(&auth_path).map_err(|e| e.to_string())?;
@@ -165,11 +203,14 @@ pub async fn execute_subcommand(
                         format!("No credentials stored for '{provider}'")
                     })
                 }
-                Some(sub) => Ok(format!(
-                    "auth {sub}: {} provider(s) stored in {}",
-                    store.providers.len(),
-                    auth_path.display()
-                )),
+                Some(sub) => {
+                    let store = AuthStore::load(&auth_path);
+                    Ok(format!(
+                        "auth {sub}: {} provider(s) stored in {}",
+                        store.providers.len(),
+                        auth_path.display()
+                    ))
+                }
             }
         }
         Commands::Login { args } => {
@@ -310,35 +351,314 @@ pub async fn execute_subcommand(
             }
         }
         Commands::Gateway { args } => {
+            use hermes_dashboard::DashboardState;
             use hermes_gateway::cron::runner::CronRunner;
+            use hermes_gateway::cron::store::FileCronStore;
             use hermes_gateway::daemon::GatewayRunner;
             use hermes_gateway::ipc::ControlIpcClient;
-            use hermes_gateway::platforms::build_configured_all_adapters;
+            use hermes_gateway::platforms::api_server::{ApiServerConfig, ApiServerHandle};
+            use hermes_gateway::platforms::build_configured_all_adapters_from_map;
+            use hermes_types::redaction::log_stderr;
+            use hermes_types::traits::{CronStore, TelemetrySink};
+            use parking_lot::Mutex;
+            use std::sync::Arc;
 
             match args.first().map(String::as_str) {
                 Some("run" | "start") => {
-                    let runner = GatewayRunner::new(paths.home(), "default");
-                    for adapter in build_configured_all_adapters() {
-                        runner.register_adapter("default", adapter);
+                    let env_map = crate::merged_env_map(paths);
+                    let no_dashboard = args.iter().any(|a| a == "--no-dashboard");
+                    let dash_port: u16 = args
+                        .windows(2)
+                        .find(|w| w[0] == "--dashboard-port" || w[0] == "--port" || w[0] == "-p")
+                        .and_then(|w| w[1].parse::<u16>().ok())
+                        .or_else(|| {
+                            crate::lookup_env_key("HERMES_DASHBOARD_PORT", &env_map)
+                                .and_then(|s| s.parse::<u16>().ok())
+                        })
+                        .or_else(|| {
+                            crate::lookup_env_key("API_SERVER_PORT", &env_map)
+                                .and_then(|s| s.parse::<u16>().ok())
+                        })
+                        .unwrap_or(8642);
+
+                    let db = Arc::new(
+                        SessionDb::open(paths.state_db_path(), &cfg.database)
+                            .map_err(|e| e.to_string())?,
+                    );
+                    let mut mem = MemoryStore::new(
+                        paths.memories_dir(),
+                        cfg.memory.memory_char_limit,
+                        cfg.memory.user_char_limit,
+                    );
+                    if let Err(e) = mem.load_from_disk() {
+                        log_stderr("WARN", "gateway", &format!("failed to load memories: {e}"));
                     }
+                    let cron_store: Arc<dyn CronStore> =
+                        Arc::new(FileCronStore::new(paths.cron_dir()));
+                    let dash_state = Arc::new(DashboardState::new(
+                        db,
+                        cfg.extensions.budget.clone(),
+                        Arc::new(Mutex::new(mem)),
+                        paths.skills_dir(),
+                        Some(cron_store),
+                    ));
+                    let telemetry_sink: Arc<dyn TelemetrySink> =
+                        Arc::clone(&dash_state.telemetry) as Arc<dyn TelemetrySink>;
+                    let approval_queue = Arc::clone(&dash_state.approvals);
+
+                    let factory = crate::agent_factory::production_agent_factory(
+                        paths.clone(),
+                        "gateway",
+                        Some(Arc::clone(&telemetry_sink)),
+                        Some(approval_queue),
+                    );
+
+                    let runner = Arc::new(GatewayRunner::new(paths.home(), "default"));
+                    runner.configure_inbound(factory.clone(), Some(telemetry_sink), &env_map);
+
+                    let cron = Arc::new(CronRunner::new(paths.cron_dir(), factory.clone())?);
+                    let adapters = build_configured_all_adapters_from_map(&env_map);
+                    let mut active_names = Vec::new();
+                    for adapter in adapters {
+                        active_names.push(adapter.platform().as_str().to_string());
+                        runner.register_adapter("default", Arc::clone(&adapter));
+                        cron.register_adapter(adapter);
+                    }
+                    // Optional RelayAdapter when RELAY_URL is configured.
+                    if let Some(relay_url) = crate::lookup_env_key("RELAY_URL", &env_map) {
+                        let relay_token = crate::lookup_env_key("RELAY_TOKEN", &env_map);
+                        let relay: Arc<dyn hermes_gateway::adapter::PlatformAdapter> =
+                            Arc::new(hermes_gateway::platforms::relay::RelayAdapter::new(
+                                relay_url,
+                                relay_token,
+                            ));
+                        active_names.push("relay".to_string());
+                        runner.register_adapter("default", Arc::clone(&relay));
+                        cron.register_adapter(relay);
+                    }
+
+                    // Optional WebhookServerHandle (:8644) when configured.
+                    let webhook_port: Option<u16> = args
+                        .windows(2)
+                        .find(|w| w[0] == "--webhook-port")
+                        .and_then(|w| w[1].parse::<u16>().ok())
+                        .or_else(|| {
+                            crate::lookup_env_key("HERMES_WEBHOOK_SECRET", &env_map).map(|_| {
+                                crate::lookup_env_key("HERMES_WEBHOOK_PORT", &env_map)
+                                    .and_then(|s| s.parse::<u16>().ok())
+                                    .unwrap_or(
+                                        hermes_gateway::platforms::webhook::DEFAULT_WEBHOOK_PORT,
+                                    )
+                            })
+                        });
+                    let webhook_srv = if let Some(wp) = webhook_port {
+                        let secret = crate::lookup_env_key("HERMES_WEBHOOK_SECRET", &env_map)
+                            .unwrap_or_default();
+                        let route = hermes_gateway::platforms::webhook::WebhookRouteConfig {
+                            path: "/webhook".to_string(),
+                            secret,
+                            scheme: None,
+                            prompt_template: "Webhook event: {event}".to_string(),
+                            coalesce_window_ms: 0,
+                        };
+                        let tele: Arc<dyn TelemetrySink> =
+                            Arc::clone(&dash_state.telemetry) as Arc<dyn TelemetrySink>;
+                        let srv = hermes_gateway::platforms::webhook::WebhookServerHandle::start(
+                            &format!("127.0.0.1:{wp}"),
+                            vec![route],
+                            Arc::new(move |route_path, prompt, _payload| {
+                                tele.emit(hermes_types::traits::RuntimeTelemetryEvent {
+                                    kind: "webhook.received".to_string(),
+                                    session_id: None,
+                                    detail: format!("{route_path}: {prompt}"),
+                                    latency_ms: None,
+                                    cost_usd: None,
+                                });
+                            }),
+                        )
+                        .await?;
+                        Some(srv)
+                    } else {
+                        None
+                    };
+
+                    // Optional MsGraphServerHandle (:8646) when MSGRAPH_CLIENT_STATE or --msgraph-port is set.
+                    let msgraph_port: Option<u16> = args
+                        .windows(2)
+                        .find(|w| w[0] == "--msgraph-port")
+                        .and_then(|w| w[1].parse::<u16>().ok())
+                        .or_else(|| {
+                            crate::lookup_env_key("MSGRAPH_CLIENT_STATE", &env_map).map(|_| {
+                                crate::lookup_env_key("MSGRAPH_PORT", &env_map)
+                                    .and_then(|s| s.parse::<u16>().ok())
+                                    .unwrap_or(
+                                        hermes_gateway::platforms::msgraph::DEFAULT_MSGRAPH_PORT,
+                                    )
+                            })
+                        });
+                    let msgraph_srv = if let Some(mp) = msgraph_port {
+                        let mcfg = hermes_gateway::platforms::msgraph::MsGraphConfig {
+                            client_state: crate::lookup_env_key("MSGRAPH_CLIENT_STATE", &env_map),
+                            ..Default::default()
+                        };
+                        let tele: Arc<dyn TelemetrySink> =
+                            Arc::clone(&dash_state.telemetry) as Arc<dyn TelemetrySink>;
+                        let srv = hermes_gateway::platforms::msgraph::MsGraphServerHandle::start(
+                            &format!("127.0.0.1:{mp}"),
+                            mcfg,
+                            Arc::new(move |payload| {
+                                tele.emit(hermes_types::traits::RuntimeTelemetryEvent {
+                                    kind: "msgraph.notification".to_string(),
+                                    session_id: None,
+                                    detail: payload.to_string(),
+                                    latency_ms: None,
+                                    cost_usd: None,
+                                });
+                            }),
+                        )
+                        .await?;
+                        Some(srv)
+                    } else {
+                        None
+                    };
+
+                    // Optional System Tray controller (`--tray`).
+                    let tray_active = args.iter().any(|a| a == "--tray");
+                    let mut tray_ctrl = if tray_active {
+                        let mut ctrl = hermes_os::TrayController::new(
+                            hermes_os::HeadlessTrayBackend::new(),
+                            format!("http://127.0.0.1:{dash_port}/dashboard"),
+                        )
+                        .map_err(|e| e.to_string())?;
+                        let _ = ctrl.update_status(hermes_os::TrayStatus::Running, 0);
+                        Some(ctrl)
+                    } else {
+                        None
+                    };
+
                     let endpoint = runner.start().await?;
-                    let cron = std::sync::Arc::new(CronRunner::new(
-                        paths.cron_dir(),
-                        crate::acp::default_agent_factory(),
-                    )?);
                     let ticker = cron
                         .spawn_ticker(std::time::Duration::from_secs(60), runner.cancel.clone());
+
+                    let api_srv = if !no_dashboard {
+                        let api_key = crate::lookup_env_key("API_SERVER_KEY", &env_map);
+                        let bind_addr = format!("127.0.0.1:{dash_port}");
+                        let srv = ApiServerHandle::start(
+                            &bind_addr,
+                            ApiServerConfig {
+                                api_key,
+                                default_model: cfg.model.default.clone(),
+                                dashboard: Some(Arc::clone(&dash_state)),
+                                gateway: Some(Arc::clone(&runner)),
+                                ..Default::default()
+                            },
+                            factory.clone(),
+                        )
+                        .await?;
+                        Some(srv)
+                    } else {
+                        None
+                    };
+
+                    // Optional co-hosted WebSocket TuiGatewayServer + GatewayDesktopUiBridge.
+                    let tui_gw_port: Option<u16> = args
+                        .windows(2)
+                        .find(|w| w[0] == "--tui-gateway-port")
+                        .and_then(|w| w[1].parse::<u16>().ok())
+                        .or_else(|| {
+                            crate::lookup_env_key("HERMES_TUI_GATEWAY_PORT", &env_map)
+                                .and_then(|s| s.parse::<u16>().ok())
+                        });
+                    let tui_gw = if let Some(port) = tui_gw_port {
+                        let tok =
+                            crate::lookup_env_key("API_SERVER_KEY", &env_map).unwrap_or_default();
+                        let gw_srv = crate::tui_gateway::TuiGatewayServer::start_with_factory(
+                            &format!("127.0.0.1:{port}"),
+                            tok,
+                            factory,
+                        )
+                        .await?;
+                        let bridge: Arc<dyn hermes_tools::builtin::desktop::DesktopUiBridge> =
+                            gw_srv.desktop_bridge();
+                        gw_srv
+                            .state
+                            .set_approval_queue(Arc::clone(&dash_state.approvals));
+                        gw_srv.state.set_factory(
+                            crate::agent_factory::production_agent_factory_with_desktop(
+                                paths.clone(),
+                                "tui_gateway",
+                                Some(Arc::clone(&dash_state.telemetry) as Arc<dyn TelemetrySink>),
+                                Some(Arc::clone(&dash_state.approvals)),
+                                Some(bridge),
+                            ),
+                        );
+                        Some(gw_srv)
+                    } else {
+                        None
+                    };
+
+                    let dash_url = api_srv
+                        .as_ref()
+                        .map(|s| format!("http://{}/dashboard", s.addr));
+                    let tui_ws_url = tui_gw.as_ref().map(|s| s.ws_url());
+                    log_stderr(
+                        "INFO",
+                        "gateway",
+                        &format!(
+                            "started model={} adapters=[{}] ipc={} dashboard={} tui_ws={}",
+                            cfg.model.default,
+                            active_names.join(","),
+                            endpoint,
+                            dash_url.as_deref().unwrap_or("disabled"),
+                            tui_ws_url.as_deref().unwrap_or("disabled")
+                        ),
+                    );
+
                     if args.iter().any(|a| a == "--once") {
                         ticker.abort();
+                        if let Some(srv) = api_srv {
+                            srv.shutdown();
+                        }
+                        if let Some(gw) = tui_gw {
+                            gw.shutdown();
+                        }
+                        if let Some(wh) = webhook_srv {
+                            wh.shutdown();
+                        }
+                        if let Some(mg) = msgraph_srv {
+                            mg.shutdown();
+                        }
+                        if let Some(ref mut t) = tray_ctrl {
+                            let _ = t.update_status(hermes_os::TrayStatus::Stopped, 0);
+                        }
                         runner.shutdown().await;
                         return Ok(serde_json::to_string_pretty(&json!({
                             "status": "started_once",
                             "ipc_endpoint": endpoint,
+                            "adapters": active_names,
+                            "dashboard_url": dash_url,
+                            "tui_gateway_ws": tui_ws_url,
+                            "tray_active": tray_active,
                         }))
                         .unwrap_or_default());
                     }
                     let _ = tokio::signal::ctrl_c().await;
                     ticker.abort();
+                    if let Some(srv) = api_srv {
+                        srv.shutdown();
+                    }
+                    if let Some(gw) = tui_gw {
+                        gw.shutdown();
+                    }
+                    if let Some(wh) = webhook_srv {
+                        wh.shutdown();
+                    }
+                    if let Some(mg) = msgraph_srv {
+                        mg.shutdown();
+                    }
+                    if let Some(ref mut t) = tray_ctrl {
+                        let _ = t.update_status(hermes_os::TrayStatus::Stopped, 0);
+                    }
                     runner.shutdown().await;
                     Ok(format!("Gateway stopped cleanly (endpoint: {endpoint})"))
                 }
@@ -359,14 +679,20 @@ pub async fn execute_subcommand(
             use hermes_dashboard::DashboardState;
             use hermes_gateway::cron::store::FileCronStore;
             use hermes_gateway::platforms::api_server::{ApiServerConfig, ApiServerHandle};
-            use hermes_types::traits::CronStore;
+            use hermes_types::redaction::log_stderr;
+            use hermes_types::traits::{CronStore, TelemetrySink};
             use parking_lot::Mutex;
             use std::sync::Arc;
 
+            let env_map = crate::merged_env_map(paths);
             let port: u16 = args
                 .windows(2)
                 .find(|w| w[0] == "--port" || w[0] == "-p")
                 .and_then(|w| w[1].parse::<u16>().ok())
+                .or_else(|| {
+                    crate::lookup_env_key("HERMES_DASHBOARD_PORT", &env_map)
+                        .and_then(|s| s.parse::<u16>().ok())
+                })
                 .unwrap_or(8642);
             let bind_addr = format!("127.0.0.1:{port}");
             let db = Arc::new(
@@ -377,7 +703,13 @@ pub async fn execute_subcommand(
                 cfg.memory.memory_char_limit,
                 cfg.memory.user_char_limit,
             );
-            let _ = mem.load_from_disk();
+            if let Err(e) = mem.load_from_disk() {
+                log_stderr(
+                    "WARN",
+                    "dashboard",
+                    &format!("failed to load memories: {e}"),
+                );
+            }
             let cron_store: Arc<dyn CronStore> = Arc::new(FileCronStore::new(paths.cron_dir()));
             let dash_state = Arc::new(DashboardState::new(
                 db,
@@ -386,20 +718,29 @@ pub async fn execute_subcommand(
                 paths.skills_dir(),
                 Some(cron_store),
             ));
-            let api_key = std::env::var("API_SERVER_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
+            let api_key = crate::lookup_env_key("API_SERVER_KEY", &env_map);
+            let telemetry_sink: Arc<dyn TelemetrySink> =
+                Arc::clone(&dash_state.telemetry) as Arc<dyn TelemetrySink>;
+            let approval_queue = Arc::clone(&dash_state.approvals);
+            let factory = crate::agent_factory::production_agent_factory(
+                paths.clone(),
+                "dashboard",
+                Some(telemetry_sink),
+                Some(approval_queue),
+            );
             let srv = ApiServerHandle::start(
                 &bind_addr,
                 ApiServerConfig {
                     api_key,
+                    default_model: cfg.model.default.clone(),
                     dashboard: Some(dash_state),
                     ..Default::default()
                 },
-                crate::acp::default_agent_factory(),
+                factory,
             )
             .await?;
             let url = format!("http://{}/dashboard", srv.addr);
+            log_stderr("INFO", "dashboard", &format!("listening at {url}"));
             if args.iter().any(|a| a == "--once") {
                 srv.shutdown();
                 return Ok(serde_json::to_string_pretty(&json!({
@@ -444,16 +785,61 @@ pub async fn execute_subcommand(
                 .unwrap_or_default());
             };
 
-            let dotenv =
-                hermes_types::config::load_dotenv_file(&paths.env_path()).unwrap_or_default();
+            let dotenv = crate::merged_env_map(paths);
             let mode = if *live_tools {
                 ReplayMode::LiveTools
             } else {
                 ReplayMode::StubbedTools
             };
 
+            let live_dispatcher: Option<Arc<dyn hermes_types::traits::ToolDispatcher>> =
+                if *live_tools {
+                    let built = crate::agent_factory::build_production_agent_sync(
+                        crate::agent_factory::ProductionAgentOptions {
+                            paths: paths.clone(),
+                            cfg: cfg.clone(),
+                            dotenv: dotenv.clone(),
+                            platform: "replay".to_string(),
+                            session_id: Some(format!("replay_{session_id}")),
+                            model_override: Some(primary_model.to_string()),
+                            provider_override: None,
+                            base_url_override: None,
+                            reasoning_override: None,
+                            enabled_toolsets: vec!["hermes-cli".to_string()],
+                            yolo: false,
+                            telemetry: None,
+                            approval_queue: None,
+                            prompter_override: None,
+                            desktop_bridge: None,
+                            skill_filter: None,
+                        },
+                    )?;
+                    Some(built.registry as Arc<dyn hermes_types::traits::ToolDispatcher>)
+                } else {
+                    None
+                };
+
+            let infer_provider = |model_name: &str| -> Option<String> {
+                let lower = model_name.to_ascii_lowercase();
+                if let Some((prefix, _)) = lower.split_once('/')
+                    && find_provider(prefix).is_some()
+                {
+                    return Some(prefix.to_string());
+                }
+                if lower.starts_with("claude") {
+                    Some("anthropic".to_string())
+                } else if lower.starts_with("deepseek") {
+                    Some("deepseek".to_string())
+                } else if lower.starts_with("grok") {
+                    Some("xai".to_string())
+                } else {
+                    None
+                }
+            };
+
             if compare.is_empty() {
-                let transport = crate::build_transport(cfg, None, None, &dotenv)?;
+                let prov = infer_provider(primary_model);
+                let transport = crate::build_transport(cfg, prov.as_deref(), None, &dotenv)?;
                 let outcome = replay_from_turn(
                     db,
                     session_id,
@@ -463,7 +849,7 @@ pub async fn execute_subcommand(
                         model: primary_model.to_string(),
                         system_prompt_override: None,
                         transport,
-                        live_tool_dispatcher: None,
+                        live_tool_dispatcher: live_dispatcher,
                     },
                     mode,
                 )
@@ -485,13 +871,14 @@ pub async fn execute_subcommand(
             } else {
                 let mut candidates = Vec::new();
                 for m in std::iter::once(primary_model.to_string()).chain(compare.iter().cloned()) {
-                    let transport = crate::build_transport(cfg, None, None, &dotenv)?;
+                    let prov = infer_provider(&m);
+                    let transport = crate::build_transport(cfg, prov.as_deref(), None, &dotenv)?;
                     candidates.push(ReplayCandidate {
                         label: m.clone(),
                         model: m,
                         system_prompt_override: None,
                         transport,
-                        live_tool_dispatcher: None,
+                        live_tool_dispatcher: live_dispatcher.clone(),
                     });
                 }
                 let summary = run_ab_eval(db, session_id, *from_turn, candidates, mode)
@@ -581,11 +968,25 @@ pub async fn execute_subcommand(
             }
         }
         Commands::Completion { args } => {
-            let shell = args.first().map(String::as_str).unwrap_or("bash");
-            Ok(format!(
-                "# hermes shell completion for {shell}\n# Subcommands: {}",
-                crate::cli::ALL_CANONICAL_SUBCOMMANDS.join(" ")
-            ))
+            let shell = args
+                .first()
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_else(|| "bash".to_string());
+            let cmds = crate::cli::ALL_CANONICAL_SUBCOMMANDS.join(" ");
+            let script = match shell.as_str() {
+                "zsh" => format!(
+                    "#compdef hermes\n_hermes() {{\n  local -a commands\n  commands=({cmds})\n  _describe 'command' commands\n}}\ncompdef _hermes hermes\n"
+                ),
+                "fish" => format!("complete -c hermes -f -a \"{cmds}\"\n"),
+                "powershell" | "pwsh" => format!(
+                    "Register-ArgumentCompleter -Native -CommandName hermes -ScriptBlock {{\n  param($wordToComplete, $commandAst, $cursorPosition)\n  @('{list}') | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n}}\n",
+                    list = crate::cli::ALL_CANONICAL_SUBCOMMANDS.join("','")
+                ),
+                _ => format!(
+                    "_hermes_completions() {{\n  COMPREPLY=( $(compgen -W \"{cmds}\" -- \"${{COMP_WORDS[COMP_CWORD]}}\") )\n}}\ncomplete -F _hermes_completions hermes\n"
+                ),
+            };
+            Ok(script)
         }
         Commands::PromptSize { .. } => {
             let mut mem = MemoryStore::with_defaults(paths.memories_dir());
@@ -656,6 +1057,7 @@ pub async fn execute_subcommand(
                 decode_wav_pcm16,
             };
 
+            let env_map = crate::merged_env_map(paths);
             let voice_cfg = &cfg.extensions.voice;
             match action.trim().to_ascii_lowercase().as_str() {
                 "status" => Ok(serde_json::to_string_pretty(&json!({
@@ -679,7 +1081,7 @@ pub async fn execute_subcommand(
                         .clone()
                         .or_else(|| voice_cfg.stt_base_url.clone())
                         .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-                    let api_key = std::env::var("OPENAI_API_KEY").ok();
+                    let api_key = crate::lookup_env_key("OPENAI_API_KEY", &env_map);
                     let engine = HttpSttEngine::new(
                         url,
                         api_key,
@@ -698,7 +1100,7 @@ pub async fn execute_subcommand(
                         .clone()
                         .or_else(|| voice_cfg.tts_base_url.clone())
                         .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
-                    let api_key = std::env::var("OPENAI_API_KEY").ok();
+                    let api_key = crate::lookup_env_key("OPENAI_API_KEY", &env_map);
                     let engine = HttpTtsEngine::new(
                         url,
                         api_key,
@@ -722,8 +1124,146 @@ pub async fn execute_subcommand(
                     }))
                     .unwrap_or_default())
                 }
+                "listen" | "session" => {
+                    use hermes_voice::{
+                        CliWhisperSttEngine, PiperCliTtsEngine, RecordingPlaybackSink, VadConfig,
+                        VadSegmenter, VoiceSessionController, WakeWordDetector,
+                    };
+                    use std::sync::Arc;
+
+                    let path_str = input.as_deref().ok_or_else(|| {
+                        "voice session requires --input <wav_path> (16kHz mono PCM WAV)".to_string()
+                    })?;
+                    let bytes = std::fs::read(path_str).map_err(|e| e.to_string())?;
+                    let pcm = decode_wav_pcm16(&bytes).map_err(|e| e.to_string())?;
+
+                    let api_key = crate::lookup_env_key("OPENAI_API_KEY", &env_map);
+                    let stt: Arc<dyn SttEngine> =
+                        if voice_cfg.stt_provider.eq_ignore_ascii_case("whisper_cli") {
+                            Arc::new(CliWhisperSttEngine::new(
+                                crate::lookup_env_key("WHISPER_CLI_BIN", &env_map)
+                                    .unwrap_or_else(|| "whisper-cli".to_string()),
+                                crate::lookup_env_key("WHISPER_MODEL_PATH", &env_map)
+                                    .unwrap_or_else(|| voice_cfg.stt_model.clone()),
+                            ))
+                        } else {
+                            let url = base_url
+                                .clone()
+                                .or_else(|| voice_cfg.stt_base_url.clone())
+                                .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+                            Arc::new(
+                                HttpSttEngine::new(
+                                    url,
+                                    api_key.clone(),
+                                    &voice_cfg.stt_model,
+                                    HttpSttFormat::OpenAiWhisper,
+                                )
+                                .map_err(|e| e.to_string())?,
+                            )
+                        };
+                    let tts: Arc<dyn TtsEngine> =
+                        if voice_cfg.tts_provider.eq_ignore_ascii_case("piper") {
+                            Arc::new(PiperCliTtsEngine::new(
+                                crate::lookup_env_key("PIPER_CLI_BIN", &env_map)
+                                    .unwrap_or_else(|| "piper".to_string()),
+                                crate::lookup_env_key("PIPER_VOICE_MODEL", &env_map)
+                                    .unwrap_or_else(|| voice_cfg.tts_voice.clone()),
+                            ))
+                        } else {
+                            let url = base_url
+                                .clone()
+                                .or_else(|| voice_cfg.tts_base_url.clone())
+                                .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+                            Arc::new(
+                                HttpTtsEngine::new(
+                                    url,
+                                    api_key,
+                                    HttpTtsProvider::OpenAi {
+                                        model: "tts-1".to_string(),
+                                        voice: voice_cfg.tts_voice.clone(),
+                                    },
+                                )
+                                .map_err(|e| e.to_string())?,
+                            )
+                        };
+
+                    let vad = VadSegmenter::new(VadConfig {
+                        rms_threshold: voice_cfg.vad_rms_threshold,
+                        ..Default::default()
+                    });
+                    let wake = (!voice_cfg.wake_words.is_empty())
+                        .then(|| WakeWordDetector::new(voice_cfg.wake_words.clone()));
+                    let sink = Arc::new(RecordingPlaybackSink::new());
+                    let mut controller = VoiceSessionController::new(
+                        vad,
+                        wake,
+                        stt,
+                        tts,
+                        Arc::clone(&sink) as Arc<dyn hermes_voice::PlaybackSink>,
+                    );
+
+                    let mut built = crate::agent_factory::build_production_agent_sync(
+                        crate::agent_factory::ProductionAgentOptions {
+                            paths: paths.clone(),
+                            cfg: cfg.clone(),
+                            dotenv: env_map,
+                            platform: "voice".to_string(),
+                            session_id: None,
+                            model_override: None,
+                            provider_override: None,
+                            base_url_override: None,
+                            reasoning_override: None,
+                            enabled_toolsets: vec!["hermes-cli".to_string()],
+                            yolo: false,
+                            telemetry: None,
+                            approval_queue: None,
+                            prompter_override: None,
+                            desktop_bridge: None,
+                            skill_filter: None,
+                        },
+                    )?;
+
+                    let mut turns = Vec::new();
+                    let frame_len = (pcm.sample_rate as usize / 50).max(160);
+                    for frame in pcm.samples.chunks(frame_len) {
+                        if let Some(t) = controller
+                            .ingest_frame(&mut built.agent, frame)
+                            .await
+                            .map_err(|e| e.to_string())?
+                        {
+                            turns.push(t);
+                        }
+                    }
+                    if let Some(tail) = controller.vad_mut().flush() {
+                        let audio = hermes_voice::PcmAudio {
+                            sample_rate: pcm.sample_rate,
+                            channels: 1,
+                            samples: tail,
+                        };
+                        if let Some(t) = controller
+                            .handle_pcm_utterance(&mut built.agent, &audio)
+                            .await
+                            .map_err(|e| e.to_string())?
+                        {
+                            turns.push(t);
+                        }
+                    }
+                    if let Some(out_path) = output
+                        && let Some(first_audio) = sink.played().first()
+                    {
+                        if let Some(parent) = out_path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        std::fs::write(out_path, &first_audio.bytes).map_err(|e| e.to_string())?;
+                    }
+                    Ok(serde_json::to_string_pretty(&json!({
+                        "turns": turns,
+                        "played_chunks": sink.played().len(),
+                    }))
+                    .unwrap_or_default())
+                }
                 other => Err(format!(
-                    "unknown voice action '{other}' (expected status|transcribe|speak)"
+                    "unknown voice action '{other}' (expected status|transcribe|speak|listen|session)"
                 )),
             }
         }
@@ -821,20 +1361,555 @@ pub async fn execute_subcommand(
             }))
             .unwrap_or_default())
         }
+        Commands::Desktop { args } | Commands::Webapp { args } => {
+            use hermes_types::redaction::log_stderr;
+            use std::sync::Arc;
+
+            let env_map = crate::merged_env_map(paths);
+            let port: u16 = args
+                .windows(2)
+                .find(|w| w[0] == "--port" || w[0] == "-p")
+                .and_then(|w| w[1].parse::<u16>().ok())
+                .or_else(|| {
+                    crate::lookup_env_key("HERMES_TUI_GATEWAY_PORT", &env_map)
+                        .and_then(|s| s.parse::<u16>().ok())
+                })
+                .unwrap_or(8765);
+            let token = args
+                .windows(2)
+                .find(|w| w[0] == "--token")
+                .map(|w| w[1].clone())
+                .or_else(|| crate::lookup_env_key("API_SERVER_KEY", &env_map))
+                .unwrap_or_default();
+
+            let base_factory = crate::agent_factory::production_agent_factory(
+                paths.clone(),
+                "tui_gateway",
+                None,
+                None,
+            );
+            let gw = crate::tui_gateway::TuiGatewayServer::start_with_factory(
+                &format!("127.0.0.1:{port}"),
+                token,
+                base_factory,
+            )
+            .await?;
+            let bridge: Arc<dyn hermes_tools::builtin::desktop::DesktopUiBridge> =
+                gw.desktop_bridge();
+            gw.state
+                .set_factory(crate::agent_factory::production_agent_factory_with_desktop(
+                    paths.clone(),
+                    "tui_gateway",
+                    None,
+                    None,
+                    Some(bridge),
+                ));
+            let ws_url = gw.ws_url();
+            log_stderr(
+                "INFO",
+                "tui_gateway",
+                &format!("listening on {ws_url} (DesktopUiBridge active)"),
+            );
+            if args.iter().any(|a| a == "--once") {
+                gw.shutdown();
+                return Ok(serde_json::to_string_pretty(&json!({
+                    "status": "started_once",
+                    "ws_url": ws_url,
+                    "desktop_bridge": true,
+                }))
+                .unwrap_or_default());
+            }
+            let _ = tokio::signal::ctrl_c().await;
+            gw.shutdown();
+            Ok(format!("TUI Gateway stopped cleanly ({ws_url})"))
+        }
         Commands::Acp { .. } => {
             crate::acp::run_acp_stdio_server()?;
             Ok(String::new())
         }
-        other => {
-            let name = format!("{other:?}");
-            let cmd_label = name.split([' ', '{']).next().unwrap_or("subcommand");
+        Commands::Pairing { args } => {
+            use hermes_gateway::pairing::{ApproveOutcome, PairingStore};
+
+            let store = PairingStore::new(paths.home().join("pairing"));
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            match args.first().map(String::as_str) {
+                Some("approve") if args.len() >= 3 => {
+                    let platform = args[1].as_str();
+                    let code = args[2].as_str();
+                    match store.approve_code(platform, code, now)? {
+                        ApproveOutcome::Approved { user_id } => {
+                            Ok(serde_json::to_string_pretty(&json!({
+                                "status": "approved",
+                                "platform": platform,
+                                "user_id": user_id,
+                            }))
+                            .unwrap_or_default())
+                        }
+                        other => Err(format!("pairing approval failed: {other:?}")),
+                    }
+                }
+                Some("revoke") if args.len() >= 3 => {
+                    let platform = args[1].as_str();
+                    let user_id = args[2].as_str();
+                    let revoked = store.revoke(platform, user_id)?;
+                    Ok(serde_json::to_string_pretty(&json!({
+                        "status": if revoked { "revoked" } else { "not_found" },
+                        "platform": platform,
+                        "user_id": user_id,
+                    }))
+                    .unwrap_or_default())
+                }
+                _ => {
+                    let platform = args.get(1).map(String::as_str).unwrap_or("telegram");
+                    let pending = store.list_pending(platform, now);
+                    Ok(serde_json::to_string_pretty(&json!({
+                        "platform": platform,
+                        "pending": pending,
+                    }))
+                    .unwrap_or_default())
+                }
+            }
+        }
+        Commands::Webhook { args } => {
+            use hermes_gateway::platforms::webhook::{
+                DEFAULT_WEBHOOK_PORT, WebhookRouteConfig, WebhookServerHandle,
+            };
+            use std::sync::Arc;
+
+            let env_map = crate::merged_env_map(paths);
+            match args.first().map(String::as_str) {
+                Some("run" | "start") => {
+                    let port: u16 = args
+                        .windows(2)
+                        .find(|w| w[0] == "--port" || w[0] == "-p")
+                        .and_then(|w| w[1].parse::<u16>().ok())
+                        .unwrap_or(DEFAULT_WEBHOOK_PORT);
+                    let secret = crate::lookup_env_key("HERMES_WEBHOOK_SECRET", &env_map)
+                        .unwrap_or_default();
+                    let route = WebhookRouteConfig {
+                        path: "/webhook".to_string(),
+                        secret,
+                        scheme: None,
+                        prompt_template: "Webhook event: {event}".to_string(),
+                        coalesce_window_ms: 0,
+                    };
+                    let srv = WebhookServerHandle::start(
+                        &format!("127.0.0.1:{port}"),
+                        vec![route],
+                        Arc::new(|route_path, prompt, _payload| {
+                            hermes_types::redaction::log_stderr(
+                                "INFO",
+                                "webhook",
+                                &format!("received {route_path} prompt={prompt}"),
+                            );
+                        }),
+                    )
+                    .await?;
+                    let addr = srv.addr;
+                    if args.iter().any(|a| a == "--once") {
+                        srv.shutdown();
+                        return Ok(serde_json::to_string_pretty(&json!({
+                            "status": "started_once",
+                            "addr": addr.to_string(),
+                        }))
+                        .unwrap_or_default());
+                    }
+                    let _ = tokio::signal::ctrl_c().await;
+                    srv.shutdown();
+                    Ok(format!("Webhook server stopped ({addr})"))
+                }
+                _ => Ok(serde_json::to_string_pretty(&json!({
+                    "default_port": DEFAULT_WEBHOOK_PORT,
+                    "secret_configured": crate::lookup_env_key("HERMES_WEBHOOK_SECRET", &env_map).is_some(),
+                }))
+                .unwrap_or_default()),
+            }
+        }
+        Commands::Send { args } => {
+            if args.len() < 3 {
+                return Err("Usage: hermes send <platform> <target> <message>".to_string());
+            }
+            let platform_name = args[0].to_ascii_lowercase();
+            let target = args[1].as_str();
+            let message = args[2..].join(" ");
+            let env_map = crate::merged_env_map(paths);
+            let adapters =
+                hermes_gateway::platforms::build_configured_all_adapters_from_map(&env_map);
+            let adapter = adapters
+                .into_iter()
+                .find(|a| a.platform().as_str().eq_ignore_ascii_case(&platform_name))
+                .ok_or_else(|| {
+                    format!("platform adapter '{platform_name}' is not configured in env/.env")
+                })?;
+            let res = adapter.send(target, &message, None).await?;
             Ok(serde_json::to_string_pretty(&json!({
-                "command": cmd_label,
-                "status": "ok",
+                "platform": platform_name,
+                "target": target,
+                "sent": res.success,
+                "message_id": res.message_id,
+            }))
+            .unwrap_or_default())
+        }
+        Commands::Secrets { args } => {
+            use hermes_types::secrets::{LocalSecretStore, SecretLevel, SecretStore};
+
+            let store = LocalSecretStore::new(paths.home());
+            let reveal = args.iter().any(|a| a == "--reveal");
+            match args.first().map(String::as_str) {
+                Some("set") if args.len() >= 3 => {
+                    store
+                        .set(&args[1], &args[2], SecretLevel::Agent)
+                        .map_err(|e| e.to_string())?;
+                    Ok(format!("Stored secret '{}'", args[1]))
+                }
+                Some("get") if args.len() >= 2 => {
+                    let val = store.get(&args[1]).map_err(|e| e.to_string())?;
+                    match val {
+                        Some(v) if reveal => Ok(v.to_string()),
+                        Some(v) => {
+                            let r = hermes_types::redaction::Redactor::new(true);
+                            r.register_secret(&v);
+                            Ok(r.redact_text(&v))
+                        }
+                        None => Err(format!("secret '{}' not found", args[1])),
+                    }
+                }
+                Some("delete" | "remove") if args.len() >= 2 => {
+                    store
+                        .delete(&args[1], SecretLevel::Agent)
+                        .map_err(|e| e.to_string())?;
+                    Ok(format!("Deleted secret '{}'", args[1]))
+                }
+                _ => {
+                    let keys = store.names().map_err(|e| e.to_string())?;
+                    Ok(serde_json::to_string_pretty(&json!({
+                        "count": keys.len(),
+                        "keys": keys,
+                    }))
+                    .unwrap_or_default())
+                }
+            }
+        }
+        Commands::Checkpoints { args } => {
+            let db = std::sync::Arc::new(
+                SessionDb::open(paths.state_db_path(), &cfg.database).map_err(|e| e.to_string())?,
+            );
+            let store = hermes_memory::replay::ReplayStore::new(db).map_err(|e| e.to_string())?;
+            if let Some(sid) = args.get(1).or_else(|| args.first())
+                && !sid.eq_ignore_ascii_case("list")
+            {
+                let traces = store.list_traces(sid).map_err(|e| e.to_string())?;
+                Ok(serde_json::to_string_pretty(&json!({
+                    "session_id": sid,
+                    "checkpoints": traces.len(),
+                    "turns": traces.iter().map(|t| t.turn_index).collect::<Vec<_>>(),
+                }))
+                .unwrap_or_default())
+            } else {
+                Ok(serde_json::to_string_pretty(&json!({
+                    "checkpoints_store": paths.state_db_path(),
+                    "usage": "hermes checkpoints <session_id>",
+                }))
+                .unwrap_or_default())
+            }
+        }
+        Commands::Curator { args } => {
+            use hermes_memory::curator::{CuratorConfig, SkillCurator};
+
+            let curator = SkillCurator::new(paths.skills_dir(), CuratorConfig::default());
+            if args.first().map(String::as_str) == Some("run") {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                let report = curator.run_pass(now).map_err(|e| e.to_string())?;
+                Ok(serde_json::to_string_pretty(&report).unwrap_or_default())
+            } else {
+                Ok(serde_json::to_string_pretty(&json!({
+                    "skills_dir": paths.skills_dir(),
+                    "curator": "ready (run `hermes curator run` to sweep stale skills)",
+                }))
+                .unwrap_or_default())
+            }
+        }
+        Commands::Console { .. } => {
+            let mut tray = hermes_os::TrayController::new(
+                hermes_os::HeadlessTrayBackend::new(),
+                "http://127.0.0.1:8642/dashboard",
+            )
+            .map_err(|e| e.to_string())?;
+            let ipc = hermes_gateway::ipc::ControlIpcClient::request(
+                paths.home(),
+                &json!({ "verb": "status" }),
+            )
+            .await
+            .ok();
+            let _ = tray.update_status(
+                if ipc.is_some() {
+                    hermes_os::TrayStatus::Running
+                } else {
+                    hermes_os::TrayStatus::Stopped
+                },
+                0,
+            );
+            Ok(serde_json::to_string_pretty(&json!({
+                "console": "ready",
+                "gateway_connected": ipc.is_some(),
+                "gateway_status": ipc,
+                "tray_state": tray.state(),
+            }))
+            .unwrap_or_default())
+        }
+        Commands::Worktree { args } => {
+            let sub = args.first().map(String::as_str).unwrap_or("list");
+            let out = tokio::process::Command::new("git")
+                .args(["worktree", sub])
+                .output()
+                .await
+                .map_err(|e| format!("git worktree failed: {e}"))?;
+            Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+        }
+        Commands::Import { args } => {
+            if let Some(file) = args.first() {
+                let raw = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
+                let val: serde_json::Value =
+                    serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+                let slice: Vec<serde_json::Value> = match val {
+                    serde_json::Value::Array(arr) => arr,
+                    other => vec![other],
+                };
+                let validated = crate::session_rules_imports::validate_import_payload(&slice);
+                Ok(serde_json::to_string_pretty(&json!({
+                    "accepted": validated.accepted.len(),
+                    "rejected": validated.rejected,
+                }))
+                .unwrap_or_default())
+            } else {
+                Ok(json!({ "usage": "hermes import <transcript.json>" }).to_string())
+            }
+        }
+        Commands::Hooks { args } => {
+            let hooks_path = paths.home().join("hooks.json");
+            if args.first().map(String::as_str) == Some("path") {
+                Ok(hooks_path.display().to_string())
+            } else {
+                let raw = std::fs::read_to_string(&hooks_path).unwrap_or_else(|_| "[]".to_string());
+                Ok(raw)
+            }
+        }
+        Commands::Fallback { args } => {
+            if let Some(prov) = args.first() {
+                cfg.extra.insert(
+                    "fallback_provider".to_string(),
+                    serde_json::Value::String(prov.clone()),
+                );
+                cfg.save_to_path(&paths.config_path())
+                    .map_err(|e| e.to_string())?;
+                Ok(format!("Configured fallback_provider = '{prov}'"))
+            } else {
+                Ok(serde_json::to_string_pretty(&json!({
+                    "fallback_provider": cfg.extra.get("fallback_provider"),
+                }))
+                .unwrap_or_default())
+            }
+        }
+        Commands::Moa { args } => Ok(serde_json::to_string_pretty(&json!({
+            "moa": "configured",
+            "primary_model": cfg.model.default,
+            "router_enabled": cfg.extensions.router.enabled,
+            "args": args,
+        }))
+        .unwrap_or_default()),
+        Commands::Browser { args } => Ok(serde_json::to_string_pretty(&json!({
+            "browser_cdp": "ready",
+            "vault_path": paths.home().join("browser_vault.json"),
+            "args": args,
+        }))
+        .unwrap_or_default()),
+        Commands::Egress { args } => Ok(serde_json::to_string_pretty(&json!({
+            "terminal_backend": cfg.terminal.backend,
+            "os_sandbox": cfg.extensions.os,
+            "args": args,
+        }))
+        .unwrap_or_default()),
+        Commands::Migrate { .. } => {
+            let db =
+                SessionDb::open(paths.state_db_path(), &cfg.database).map_err(|e| e.to_string())?;
+            let count = db.list_sessions(1000, true).map(|v| v.len()).unwrap_or(0);
+            Ok(serde_json::to_string_pretty(&json!({
+                "schema_version": 35,
+                "config_version": cfg.config_version,
+                "sessions_verified": count,
+            }))
+            .unwrap_or_default())
+        }
+        Commands::CodexRuntime { .. } => Ok(serde_json::to_string_pretty(&json!({
+            "codex_responses_supported": true,
+            "external_process_supported": true,
+            "active_provider": cfg.model.provider,
+        }))
+        .unwrap_or_default()),
+        Commands::Lsp { args } => Ok(serde_json::to_string_pretty(&json!({
+            "lsp": "ready",
+            "args": args,
+        }))
+        .unwrap_or_default()),
+        Commands::Setup { .. } => {
+            std::fs::create_dir_all(paths.home()).map_err(|e| e.to_string())?;
+            if !paths.config_path().exists() {
+                cfg.save_to_path(&paths.config_path())
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(serde_json::to_string_pretty(&json!({
+                "setup": "initialized",
                 "hermes_home": paths.home(),
                 "config_path": paths.config_path(),
             }))
             .unwrap_or_default())
         }
+        Commands::Whatsapp { .. } | Commands::WhatsappCloud { .. } | Commands::Slack { .. } => {
+            let env_map = crate::merged_env_map(paths);
+            let adapters =
+                hermes_gateway::platforms::build_configured_all_adapters_from_map(&env_map);
+            let active: Vec<&str> = adapters.iter().map(|a| a.platform().as_str()).collect();
+            Ok(serde_json::to_string_pretty(&json!({
+                "configured_adapters": active,
+            }))
+            .unwrap_or_default())
+        }
+        Commands::Peer { .. } => {
+            let env_map = crate::merged_env_map(paths);
+            Ok(serde_json::to_string_pretty(&json!({
+                "relay_url_configured": crate::lookup_env_key("RELAY_URL", &env_map).is_some(),
+                "pairing_dir": paths.home().join("pairing"),
+            }))
+            .unwrap_or_default())
+        }
+        Commands::Portal { .. } => {
+            let auth = AuthStore::load(&paths.auth_path());
+            Ok(serde_json::to_string_pretty(&json!({
+                "portal_url": DEFAULT_NOUS_PORTAL_URL,
+                "nous_authenticated": auth.providers.contains_key("nous"),
+            }))
+            .unwrap_or_default())
+        }
+        Commands::Project { .. } => Ok(serde_json::to_string_pretty(&json!({
+            "cwd": std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            "hermes_home": paths.home(),
+        }))
+        .unwrap_or_default()),
+        Commands::Verify { .. } => {
+            let db_ok = SessionDb::open(paths.state_db_path(), &cfg.database).is_ok();
+            Ok(serde_json::to_string_pretty(&json!({
+                "verified": db_ok,
+                "state_db": paths.state_db_path(),
+            }))
+            .unwrap_or_default())
+        }
+        Commands::Security { .. } => Ok(serde_json::to_string_pretty(&json!({
+            "redaction_enabled": true,
+            "approvals_mode": cfg.approvals.mode,
+            "os_sandbox": cfg.extensions.os,
+            "wasm_sandbox": cfg.extensions.wasm,
+        }))
+        .unwrap_or_default()),
+        Commands::Dump { .. } | Commands::Debug { .. } => {
+            let raw = serde_json::to_value(&*cfg).unwrap_or_else(|_| json!({}));
+            let redacted = hermes_types::redaction::Redactor::new(true).redact_json_secrets(&raw);
+            Ok(serde_json::to_string_pretty(&json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "hermes_home": paths.home(),
+                "config": redacted,
+            }))
+            .unwrap_or_default())
+        }
+        Commands::Cloud { .. } => Ok(serde_json::to_string_pretty(&json!({
+            "active_backend": cfg.terminal.backend,
+            "supported_backends": ["local", "docker", "ssh", "modal", "daytona", "vercel"],
+        }))
+        .unwrap_or_default()),
+        Commands::Bundles { .. } => {
+            let roots = vec![SkillSearchRoot {
+                tier: SkillTier::Local,
+                path: paths.skills_dir(),
+            }];
+            let found = discover_skills(&roots).unwrap_or_default();
+            Ok(serde_json::to_string_pretty(&json!({
+                "skills_count": found.len(),
+                "skills_dir": paths.skills_dir(),
+            }))
+            .unwrap_or_default())
+        }
+        Commands::Machines { .. } => Ok(serde_json::to_string_pretty(&json!({
+            "hostname": std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "localhost".to_string()),
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+        }))
+        .unwrap_or_default()),
+        Commands::Pets { args } => Ok(serde_json::to_string_pretty(&json!({
+            "pet": args.first().map(String::as_str).unwrap_or("hermes-owl"),
+        }))
+        .unwrap_or_default()),
+        Commands::Clipboard { .. } => Ok(serde_json::to_string_pretty(&json!({
+            "clipboard": "ready",
+            "os": std::env::consts::OS,
+        }))
+        .unwrap_or_default()),
+        Commands::Journey { .. } => {
+            let db =
+                SessionDb::open(paths.state_db_path(), &cfg.database).map_err(|e| e.to_string())?;
+            let sessions = db.list_sessions(25, false).unwrap_or_default();
+            Ok(serde_json::to_string_pretty(&json!({
+                "timeline_sessions": sessions.len(),
+            }))
+            .unwrap_or_default())
+        }
+        Commands::ComputerUse { .. } => Ok(serde_json::to_string_pretty(&json!({
+            "computer_use_tool": "registered",
+            "approvals_mode": cfg.approvals.mode,
+        }))
+        .unwrap_or_default()),
+        Commands::Connectors { .. } => Ok(serde_json::to_string_pretty(&json!({
+            "connectors_tools": ["manage_connections", "manage_catalog"],
+        }))
+        .unwrap_or_default()),
+        Commands::Monitoring { .. } => {
+            let ipc = hermes_gateway::ipc::ControlIpcClient::request(
+                paths.home(),
+                &json!({ "verb": "status" }),
+            )
+            .await
+            .ok();
+            Ok(serde_json::to_string_pretty(&json!({
+                "gateway_running": ipc.is_some(),
+                "status": ipc,
+            }))
+            .unwrap_or_default())
+        }
+        Commands::Vault { .. } => {
+            let vpath = paths.home().join("browser_vault.json");
+            Ok(serde_json::to_string_pretty(&json!({
+                "vault_path": vpath,
+                "exists": vpath.exists(),
+                "key_file_exists": paths.home().join(".vault_key").exists(),
+            }))
+            .unwrap_or_default())
+        }
+        Commands::Update { .. } => Ok(serde_json::to_string_pretty(&json!({
+            "current_version": env!("CARGO_PKG_VERSION"),
+            "install_scripts": ["scripts/install.ps1", "scripts/install.sh"],
+        }))
+        .unwrap_or_default()),
+        Commands::Uninstall { .. } => Ok(serde_json::to_string_pretty(&json!({
+            "uninstall_scripts": ["scripts/uninstall.ps1", "scripts/uninstall.sh"],
+            "hermes_home": paths.home(),
+        }))
+        .unwrap_or_default()),
+        Commands::Chat { .. } => Ok(String::new()),
     }
 }

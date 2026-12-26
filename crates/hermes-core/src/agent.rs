@@ -8,12 +8,13 @@ use std::sync::Arc;
 
 use hermes_memory::curator::ReviewSignals;
 use hermes_memory::files::MemoryStore;
+use hermes_memory::semantic::SemanticMemoryIndex;
 use hermes_memory::skills::SkillEntry;
 use hermes_memory::sqlite::SessionDb;
 use hermes_providers::ProviderTransport;
 use hermes_types::config::CompressionConfig;
 use hermes_types::session_rules::{DEFAULT_HEX_LEN, new_session_id};
-use hermes_types::traits::{AuxiliaryLlm, BudgetChecker, ToolDispatcher};
+use hermes_types::traits::{AuxiliaryLlm, BudgetChecker, TelemetrySink, ToolDispatcher};
 use hermes_types::wire::{FinishReason, Message, ReasoningEffort, TokenUsage};
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +80,37 @@ pub struct TurnOutcome {
     pub should_review_skill: bool,
 }
 
+/// Real-time turn event emitted by `AIAgent::run_conversation` to interactive callers
+/// (async `ratatui` TUI and `TuiGatewayServer`, Wave 2B).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TurnEvent {
+    TextDelta(String),
+    ThinkingDelta(String),
+    ToolStarted {
+        call_id: String,
+        name: String,
+        args_preview: String,
+    },
+    ToolFinished {
+        call_id: String,
+        name: String,
+        ok: bool,
+        latency_ms: u64,
+    },
+    SubagentUpdate {
+        id: String,
+        role: String,
+        status: String,
+    },
+    TurnFinished {
+        final_text: String,
+        tokens: u64,
+        cost_usd: f64,
+    },
+    TurnError(String),
+}
+
 /// Core Hermes agent runtime (`run_agent.py::AIAgent`).
 pub struct AIAgent {
     pub session_id: String,
@@ -89,6 +121,9 @@ pub struct AIAgent {
     pub tool_dispatcher: Option<Arc<dyn ToolDispatcher>>,
     pub db: Option<Arc<SessionDb>>,
     pub budget_guard: Option<Arc<dyn BudgetChecker>>,
+    pub telemetry: Option<Arc<dyn TelemetrySink>>,
+    pub semantic_index: Option<Arc<SemanticMemoryIndex>>,
+    pub turn_events: Option<tokio::sync::mpsc::UnboundedSender<TurnEvent>>,
     pub record_replay_traces: bool,
     pub memory_store: Option<MemoryStore>,
     pub skills: Option<BTreeMap<String, SkillEntry>>,
@@ -127,6 +162,9 @@ impl AIAgent {
             tool_dispatcher: None,
             db: None,
             budget_guard: None,
+            telemetry: None,
+            semantic_index: None,
+            turn_events: None,
             record_replay_traces: false,
             memory_store: None,
             skills: None,
@@ -164,6 +202,49 @@ impl AIAgent {
     pub fn with_budget_guard(mut self, guard: Arc<dyn BudgetChecker>) -> Self {
         self.budget_guard = Some(guard);
         self
+    }
+
+    pub fn with_telemetry(mut self, sink: Arc<dyn TelemetrySink>) -> Self {
+        self.telemetry = Some(sink);
+        self
+    }
+
+    pub fn with_semantic_index(mut self, index: Arc<SemanticMemoryIndex>) -> Self {
+        self.semantic_index = Some(index);
+        self
+    }
+
+    pub fn with_turn_events(mut self, tx: tokio::sync::mpsc::UnboundedSender<TurnEvent>) -> Self {
+        self.turn_events = Some(tx);
+        self
+    }
+
+    pub fn set_turn_events(&mut self, tx: Option<tokio::sync::mpsc::UnboundedSender<TurnEvent>>) {
+        self.turn_events = tx;
+    }
+
+    pub fn emit_turn_event(&self, event: TurnEvent) {
+        if let Some(ref tx) = self.turn_events {
+            let _ = tx.send(event);
+        }
+    }
+
+    /// Explicitly invoke `ContextCompressor` on the current message history under the commit fence
+    /// (used by `/compress` / `/compact` in REPL and TUI). Returns `(before_msgs, after_msgs)`.
+    pub async fn compact_now(&mut self) -> CoreResult<(usize, usize)> {
+        let before = self.messages.len();
+        let fence = self.interrupts.fence();
+        let _write_guard = fence.write().await;
+        let max_tokens = self.config.max_tokens.unwrap_or(8192) as usize;
+        let outcome = self
+            .compressor
+            .compress(&self.messages, self.config.context_length, max_tokens)
+            .await?;
+        if outcome.compressed {
+            self.messages = outcome.messages;
+            self.prompt_builder.invalidate();
+        }
+        Ok((before, self.messages.len()))
     }
 
     pub fn with_replay_recording(mut self, enabled: bool) -> Self {

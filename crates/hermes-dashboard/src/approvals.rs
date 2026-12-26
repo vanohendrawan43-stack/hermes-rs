@@ -2,11 +2,13 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 use crate::telemetry::{DashboardTelemetryHub, TelemetryEventKind};
@@ -26,6 +28,7 @@ pub struct PendingApproval {
 /// Thread-safe approval queue allowing operators to approve/deny commands from the Web Dashboard.
 pub struct DashboardApprovalQueue {
     items: Mutex<BTreeMap<String, PendingApproval>>,
+    waiters: Mutex<BTreeMap<String, oneshot::Sender<bool>>>,
     telemetry: Arc<DashboardTelemetryHub>,
 }
 
@@ -33,6 +36,7 @@ impl DashboardApprovalQueue {
     pub fn new(telemetry: Arc<DashboardTelemetryHub>) -> Self {
         Self {
             items: Mutex::new(BTreeMap::new()),
+            waiters: Mutex::new(BTreeMap::new()),
             telemetry,
         }
     }
@@ -62,6 +66,29 @@ impl DashboardApprovalQueue {
             json!({ "request_id": item.request_id, "reason": item.reason }),
         );
         item
+    }
+
+    /// Enqueue an approval request and asynchronously wait until an operator clicks
+    /// Approve (`Ok(true)`) or Deny (`Ok(false)`) in the Web Dashboard, or `timeout` elapses.
+    pub async fn enqueue_and_wait(
+        &self,
+        session_id: impl Into<String>,
+        command: impl Into<String>,
+        reason: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<bool, String> {
+        let item = self.enqueue(session_id, command, reason);
+        let (tx, rx) = oneshot::channel();
+        self.waiters.lock().insert(item.request_id.clone(), tx);
+        match tokio::time::timeout(timeout, rx).await {
+            Ok(Ok(allowed)) => Ok(allowed),
+            Ok(Err(_)) => Err("approval waiter dropped".to_string()),
+            Err(_) => {
+                self.waiters.lock().remove(&item.request_id);
+                let _ = self.resolve(&item.request_id, "deny");
+                Ok(false)
+            }
+        }
     }
 
     pub fn list_pending(&self) -> Vec<PendingApproval> {
@@ -98,6 +125,9 @@ impl DashboardApprovalQueue {
             None,
             json!({ "request_id": updated.request_id, "decision": norm }),
         );
+        if let Some(tx) = self.waiters.lock().remove(request_id) {
+            let _ = tx.send(norm == "allow");
+        }
         Ok(updated)
     }
 }

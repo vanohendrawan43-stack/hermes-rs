@@ -10,21 +10,35 @@
 pub mod render;
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use hermes_core::agent::AIAgent;
+use hermes_core::agent::{AIAgent, TurnEvent};
 use hermes_core::sanitize::StreamingThinkScrubber;
+use hermes_sandbox::local::LocalBackend;
+use hermes_sandbox::{ExecRequest, TerminalBackend};
+use hermes_tools::approval::{ApprovalMode, HermesApprovalGate, InteractivePrompter};
+use hermes_types::config::HermesConfig;
+use hermes_types::paths::HermesPaths;
+use hermes_types::redaction::Redactor;
+use hermes_types::traits::ApprovalDecision;
+use hermes_types::wire::ReasoningEffort;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
 use crate::skins::{SkinConfig, TerminalPolarity, resolve_skin};
-use crate::slash::{SlashOutcome, SlashSessionState, command_registry, dispatch_slash_command};
+use crate::slash::{
+    SlashOutcome, SlashSessionState, apply_slash_runtime, command_registry, dispatch_slash_command,
+};
 
 /// Single entry in the TUI chat transcript.
 #[derive(Debug, Clone)]
@@ -176,6 +190,87 @@ pub enum TuiAction {
     Quit,
 }
 
+/// Out-of-band modal request sent from background tool execution (`InteractivePrompter`,
+/// `Clarify`, or `/resume`) to the live TUI event loop.
+pub enum TuiModalRequest {
+    Approval {
+        command: String,
+        reason: String,
+        reply: oneshot::Sender<ApprovalDecision>,
+    },
+    Clarify {
+        question: String,
+        choices: Vec<String>,
+        reply: oneshot::Sender<String>,
+    },
+    SessionResume {
+        sessions: Vec<(String, String)>,
+        reply: oneshot::Sender<Option<String>>,
+    },
+}
+
+/// `InteractivePrompter` implementation forwarding tool approval prompts to the live TUI modal.
+pub struct TuiApprovalPrompter {
+    tx: mpsc::UnboundedSender<TuiModalRequest>,
+}
+
+impl TuiApprovalPrompter {
+    pub fn new(tx: mpsc::UnboundedSender<TuiModalRequest>) -> Self {
+        Self { tx }
+    }
+}
+
+#[async_trait]
+impl InteractivePrompter for TuiApprovalPrompter {
+    async fn prompt(&self, title: &str, detail: &str) -> ApprovalDecision {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .tx
+            .send(TuiModalRequest::Approval {
+                command: title.to_string(),
+                reason: detail.to_string(),
+                reply: reply_tx,
+            })
+            .is_err()
+        {
+            return ApprovalDecision::Deny {
+                reason: "TUI modal channel closed".to_string(),
+            };
+        }
+        reply_rx.await.unwrap_or(ApprovalDecision::Deny {
+            reason: "TUI approval cancelled".to_string(),
+        })
+    }
+}
+
+/// Execute a `!cmd` / `{!cmd}` shell escape via `LocalBackend` with automatic secret redaction.
+pub async fn run_shell_escape(cmd: &str, cwd: &Path) -> String {
+    let backend = LocalBackend::new(cwd);
+    let req = ExecRequest {
+        command: cmd.to_string(),
+        cwd: Some(cwd.to_string_lossy().to_string()),
+        timeout: Duration::from_secs(30),
+        stdin_data: None,
+        env: Default::default(),
+        cancel: CancellationToken::new(),
+    };
+    let redactor = Redactor::new(true);
+    match backend.execute(req).await {
+        Ok(out) => {
+            let safe = redactor.redact_text(out.output.trim_end());
+            if out.returncode == 0 {
+                format!("$ {cmd}\n{safe}")
+            } else {
+                format!("$ {cmd} (exit {})\n{safe}", out.returncode)
+            }
+        }
+        Err(e) => format!(
+            "$ {cmd}\n[shell error] {}",
+            redactor.redact_text(&e.to_string())
+        ),
+    }
+}
+
 /// Complete stateful model of the native Hermes TUI.
 pub struct TuiApp {
     pub skin: SkinConfig,
@@ -189,6 +284,10 @@ pub struct TuiApp {
     pub tool_lane: Vec<ToolActivityEntry>,
     pub subagent_dock: Vec<SubagentDockEntry>,
     pub modal: Option<ActiveModal>,
+    pub pending_approval_reply: Option<oneshot::Sender<ApprovalDecision>>,
+    pub pending_clarify_reply: Option<oneshot::Sender<String>>,
+    pub pending_resume_reply: Option<oneshot::Sender<Option<String>>>,
+    pub turn_in_flight: bool,
     pub status_notice: String,
     pub scroll_offset: u16,
     pub should_quit: bool,
@@ -213,10 +312,173 @@ impl TuiApp {
             tool_lane: Vec::new(),
             subagent_dock: Vec::new(),
             modal: None,
+            pending_approval_reply: None,
+            pending_clarify_reply: None,
+            pending_resume_reply: None,
+            turn_in_flight: false,
             status_notice: "Ready — Enter to send, Shift+Enter for newline, /help for commands"
                 .to_string(),
             scroll_offset: 0,
             should_quit: false,
+        }
+    }
+
+    /// Open an interactive modal from a `TuiModalRequest`.
+    pub fn open_modal_request(&mut self, req: TuiModalRequest) {
+        match req {
+            TuiModalRequest::Approval {
+                command,
+                reason,
+                reply,
+            } => {
+                self.pending_approval_reply = Some(reply);
+                self.modal = Some(ActiveModal::Approval {
+                    command,
+                    reason,
+                    selected: 0,
+                });
+                self.status_notice =
+                    "Approval required (Enter to confirm, Esc to deny)".to_string();
+            }
+            TuiModalRequest::Clarify {
+                question,
+                choices,
+                reply,
+            } => {
+                self.pending_clarify_reply = Some(reply);
+                self.modal = Some(ActiveModal::Clarify {
+                    question,
+                    choices,
+                    selected: 0,
+                });
+                self.status_notice = "Clarification required".to_string();
+            }
+            TuiModalRequest::SessionResume { sessions, reply } => {
+                self.pending_resume_reply = Some(reply);
+                self.modal = Some(ActiveModal::SessionResume {
+                    sessions,
+                    selected: 0,
+                });
+                self.status_notice = "Select session to resume".to_string();
+            }
+        }
+    }
+
+    /// Deliver a user's modal choice back to the waiting `oneshot` channel.
+    pub fn resolve_modal_decision(&mut self, modal: &str, choice: &str) {
+        match modal {
+            "approval" => {
+                if let Some(tx) = self.pending_approval_reply.take() {
+                    let decision = match choice {
+                        "allow_once" => ApprovalDecision::Allow,
+                        "allow_session" => ApprovalDecision::AllowSession,
+                        _ => ApprovalDecision::Deny {
+                            reason: "denied in TUI approval modal".to_string(),
+                        },
+                    };
+                    let _ = tx.send(decision);
+                }
+                self.status_notice = format!("Approval: {choice}");
+            }
+            "clarify" => {
+                if let Some(tx) = self.pending_clarify_reply.take() {
+                    let _ = tx.send(choice.to_string());
+                }
+                self.status_notice = format!("Clarify answered: {choice}");
+            }
+            "session_resume" => {
+                if let Some(tx) = self.pending_resume_reply.take() {
+                    let _ = tx.send(if choice.is_empty() {
+                        None
+                    } else {
+                        Some(choice.to_string())
+                    });
+                }
+                self.status_notice = format!("Resuming session: {choice}");
+            }
+            _ => {}
+        }
+    }
+
+    /// Apply a live `TurnEvent` streamed from the background `AIAgent` task.
+    pub fn apply_turn_event(&mut self, ev: TurnEvent) {
+        match ev {
+            TurnEvent::TextDelta(delta) => {
+                self.push_stream_chunk(&delta);
+            }
+            TurnEvent::ThinkingDelta(delta) => {
+                self.streaming_thinking.push_str(&delta);
+            }
+            TurnEvent::ToolStarted {
+                call_id: _,
+                name,
+                args_preview,
+            } => {
+                self.tool_lane.push(ToolActivityEntry {
+                    tool_name: name,
+                    status: "running".to_string(),
+                    detail: args_preview,
+                });
+                if self.tool_lane.len() > 8 {
+                    self.tool_lane.remove(0);
+                }
+            }
+            TurnEvent::ToolFinished {
+                call_id: _,
+                name,
+                ok,
+                latency_ms,
+            } => {
+                let status = if ok { "ok" } else { "error" }.to_string();
+                if let Some(entry) = self
+                    .tool_lane
+                    .iter_mut()
+                    .rev()
+                    .find(|e| e.tool_name == name && e.status == "running")
+                {
+                    entry.status = status;
+                    entry.detail = format!("{latency_ms}ms");
+                } else {
+                    self.tool_lane.push(ToolActivityEntry {
+                        tool_name: name,
+                        status,
+                        detail: format!("{latency_ms}ms"),
+                    });
+                }
+            }
+            TurnEvent::SubagentUpdate { id, role, status } => {
+                if let Some(existing) = self.subagent_dock.iter_mut().find(|s| s.task_id == id) {
+                    existing.status = status;
+                } else {
+                    self.subagent_dock.push(SubagentDockEntry {
+                        task_id: id,
+                        goal: role,
+                        status,
+                    });
+                }
+            }
+            TurnEvent::TurnFinished {
+                final_text,
+                tokens,
+                cost_usd,
+            } => {
+                if self.streaming_visible.is_empty() && !final_text.is_empty() {
+                    self.push_stream_chunk(&final_text);
+                }
+                self.commit_stream();
+                self.turn_in_flight = false;
+                self.status_notice = format!("Done ({tokens} tok, ${cost_usd:.4})");
+            }
+            TurnEvent::TurnError(err) => {
+                self.commit_stream();
+                self.turn_in_flight = false;
+                self.transcript.push(TranscriptEntry {
+                    role: "error".to_string(),
+                    text: err,
+                    thinking: None,
+                });
+                self.status_notice = "Turn failed / interrupted".to_string();
+            }
         }
     }
 
@@ -452,11 +714,16 @@ impl TuiApp {
     }
 }
 
-/// Run the live interactive `ratatui` + `crossterm` event loop connected to `AIAgent`.
+/// Run the live, fully async, non-blocking `ratatui` + `crossterm` event loop connected to `AIAgent`.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_interactive_tui(
-    agent: &mut AIAgent,
+    agent: AIAgent,
+    paths: HermesPaths,
+    mut cfg: HermesConfig,
+    approval_gate: Arc<HermesApprovalGate>,
     skin_name: Option<&str>,
     slash_state: SlashSessionState,
+    mut modal_rx: Option<mpsc::UnboundedReceiver<TuiModalRequest>>,
 ) -> Result<(), String> {
     enable_raw_mode().map_err(|e| format!("failed to enable raw mode: {e}"))?;
     let mut stdout = io::stdout();
@@ -468,65 +735,184 @@ pub async fn run_interactive_tui(
 
     let mut app = TuiApp::new(skin_name, TerminalPolarity::Dark, slash_state);
     let interrupts = Arc::clone(&agent.interrupts);
+    let cwd = agent.config.cwd.clone();
+
+    let (turn_tx, mut turn_rx) = mpsc::unbounded_channel::<TurnEvent>();
+    let mut agent = agent;
+    agent.set_turn_events(Some(turn_tx));
+    let shared_agent = Arc::new(AsyncMutex::new(agent));
+
+    let spawn_prompt = |prompt: String, shared: Arc<AsyncMutex<AIAgent>>, app: &mut TuiApp| {
+        app.turn_in_flight = true;
+        app.tool_lane.clear();
+        app.status_notice = "Streaming... (Ctrl+C to interrupt)".to_string();
+        tokio::spawn(async move {
+            let mut guard = shared.lock().await;
+            if let Err(e) = guard.run_conversation(&prompt).await {
+                guard.emit_turn_event(TurnEvent::TurnError(e.to_string()));
+            }
+        });
+    };
 
     let run_res: Result<(), String> = async {
         while !app.should_quit {
+            // 1. Drain all pending TurnEvents without blocking.
+            while let Ok(ev) = turn_rx.try_recv() {
+                let finished =
+                    matches!(ev, TurnEvent::TurnFinished { .. } | TurnEvent::TurnError(_));
+                app.apply_turn_event(ev);
+                if finished && !app.slash_state.queued_prompts.is_empty() {
+                    let next = app.slash_state.queued_prompts.remove(0);
+                    app.transcript.push(TranscriptEntry {
+                        role: "user".to_string(),
+                        text: next.clone(),
+                        thinking: None,
+                    });
+                    spawn_prompt(next, Arc::clone(&shared_agent), &mut app);
+                }
+            }
+
+            // 2. Drain any pending modal requests (Approval / Clarify / SessionResume).
+            if let Some(ref mut rx) = modal_rx
+                && app.modal.is_none()
+                && let Ok(req) = rx.try_recv()
+            {
+                app.open_modal_request(req);
+            }
+
+            // 3. Draw current frame.
             terminal
                 .draw(|f| render::render_tui(f, &app))
                 .map_err(|e| format!("TUI render failed: {e}"))?;
 
-            if event::poll(Duration::from_millis(50)).unwrap_or(false)
+            // 4. Non-blocking keyboard poll (20ms).
+            if event::poll(Duration::from_millis(20)).unwrap_or(false)
                 && let Ok(Event::Key(key)) = event::read()
             {
                 match app.handle_key_event(key) {
                     TuiAction::Quit => break,
                     TuiAction::Interrupt => {
                         interrupts.interrupt(Some("Ctrl+C"), false).await;
+                        app.status_notice = "Interrupt signalled (Ctrl+C)".to_string();
                     }
-                    TuiAction::Slash(SlashOutcome::ClearHistory) => {
-                        agent.messages.clear();
-                        app.transcript.clear();
-                        app.status_notice = "Started fresh session".to_string();
+                    TuiAction::ModalDecision { modal, choice } => {
+                        app.resolve_modal_decision(&modal, &choice);
                     }
-                    TuiAction::Slash(SlashOutcome::Output(msg)) => {
-                        agent.config.model = app.slash_state.model.clone();
+                    TuiAction::RunShellEscape(cmd) => {
+                        let output = run_shell_escape(&cmd, &cwd).await;
                         app.transcript.push(TranscriptEntry {
                             role: "system".to_string(),
-                            text: msg,
+                            text: output,
                             thinking: None,
                         });
                     }
-                    TuiAction::SubmitPrompt(prompt)
-                    | TuiAction::Slash(SlashOutcome::ForwardAsPrompt(prompt)) => {
-                        app.status_notice = "Thinking...".to_string();
-                        let _ = terminal.draw(|f| render::render_tui(f, &app));
-                        match agent.run_conversation(&prompt).await {
-                            Ok(outcome) => {
-                                app.push_stream_chunk(&outcome.final_text);
-                                app.commit_stream();
-                                app.status_notice = format!(
-                                    "Done ({} api calls, {} tool iters)",
-                                    outcome.api_calls, outcome.tool_iterations
-                                );
+                    TuiAction::SubmitPrompt(prompt) => {
+                        if app.turn_in_flight {
+                            app.slash_state.queued_prompts.push(prompt);
+                            app.status_notice = format!(
+                                "Queued prompt (#{}) — will run after current turn",
+                                app.slash_state.queued_prompts.len()
+                            );
+                        } else {
+                            spawn_prompt(prompt, Arc::clone(&shared_agent), &mut app);
+                        }
+                    }
+                    TuiAction::Slash(outcome) => {
+                        match outcome {
+                            SlashOutcome::Exit => break,
+                            SlashOutcome::ClearHistory => {
+                                if !app.turn_in_flight {
+                                    shared_agent.lock().await.messages.clear();
+                                    app.transcript.clear();
+                                    app.status_notice = "Started fresh session".to_string();
+                                }
                             }
-                            Err(e) => {
+                            SlashOutcome::CompactNow => {
+                                if !app.turn_in_flight {
+                                    let res = shared_agent.lock().await.compact_now().await;
+                                    let msg = match res {
+                                        Ok((b, a)) => {
+                                            format!("Compacted context: {b} -> {a} messages.")
+                                        }
+                                        Err(e) => format!("Compaction error: {e}"),
+                                    };
+                                    app.transcript.push(TranscriptEntry {
+                                        role: "system".to_string(),
+                                        text: msg,
+                                        thinking: None,
+                                    });
+                                }
+                            }
+                            SlashOutcome::UndoTurns(n) => {
+                                if !app.turn_in_flight {
+                                    let mut guard = shared_agent.lock().await;
+                                    let drop_count = (n * 2).min(guard.messages.len());
+                                    let new_len = guard.messages.len().saturating_sub(drop_count);
+                                    guard.messages.truncate(new_len);
+                                    app.status_notice = format!("Undid {n} turn(s)");
+                                }
+                            }
+                            SlashOutcome::StopTurn => {
+                                interrupts.interrupt(Some("/stop"), false).await;
+                                app.status_notice = "Stopped active turn".to_string();
+                            }
+                            SlashOutcome::Steer(text) => {
+                                interrupts.steer(text.clone());
+                                app.status_notice = format!("Steered active turn: {text}");
+                            }
+                            SlashOutcome::ForwardAsPrompt(prompt) => {
+                                if app.turn_in_flight {
+                                    app.slash_state.queued_prompts.push(prompt);
+                                } else {
+                                    spawn_prompt(prompt, Arc::clone(&shared_agent), &mut app);
+                                }
+                            }
+                            SlashOutcome::Output(msg) => {
+                                // Sync model, reasoning_effort, and yolo (ON and OFF!)
+                                if !app.turn_in_flight {
+                                    let mut guard = shared_agent.lock().await;
+                                    guard.config.model = app.slash_state.model.clone();
+                                    guard.config.reasoning_effort = app
+                                        .slash_state
+                                        .reasoning
+                                        .as_deref()
+                                        .and_then(ReasoningEffort::parse_str);
+                                    // If a rich runtime command was entered, execute it now.
+                                    if let Some(last_cmd) = app.composer.history.last().cloned()
+                                        && last_cmd.starts_with('/')
+                                        && let Some(SlashOutcome::Output(rich)) =
+                                            apply_slash_runtime(
+                                                &last_cmd,
+                                                &mut app.slash_state,
+                                                &mut guard,
+                                                &paths,
+                                                &mut cfg,
+                                                &approval_gate,
+                                            )
+                                            .await
+                                    {
+                                        app.transcript.push(TranscriptEntry {
+                                            role: "system".to_string(),
+                                            text: rich,
+                                            thinking: None,
+                                        });
+                                        continue;
+                                    }
+                                }
+                                approval_gate.set_mode(if app.slash_state.yolo {
+                                    ApprovalMode::Yolo
+                                } else {
+                                    ApprovalMode::Manual
+                                });
                                 app.transcript.push(TranscriptEntry {
-                                    role: "error".to_string(),
-                                    text: e.to_string(),
+                                    role: "system".to_string(),
+                                    text: msg,
                                     thinking: None,
                                 });
-                                app.status_notice = "Turn failed".to_string();
                             }
                         }
                     }
-                    TuiAction::RunShellEscape(cmd) => {
-                        app.transcript.push(TranscriptEntry {
-                            role: "system".to_string(),
-                            text: format!("$ {cmd}"),
-                            thinking: None,
-                        });
-                    }
-                    _ => {}
+                    TuiAction::None => {}
                 }
             }
         }

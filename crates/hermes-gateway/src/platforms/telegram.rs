@@ -68,7 +68,11 @@ impl TelegramAdapter {
             .json(&body)
             .send()
             .await
-            .map_err(|e| format!("telegram getUpdates failed: {e}"))?;
+            .map_err(|e| {
+                hermes_types::redaction::sanitize_error_text(&format!(
+                    "telegram getUpdates failed: {e}"
+                ))
+            })?;
         let val: Value = resp
             .json()
             .await
@@ -173,7 +177,11 @@ impl TelegramAdapter {
             .json(&payload)
             .send()
             .await
-            .map_err(|e| format!("telegram sendMessage failed: {e}"))?;
+            .map_err(|e| {
+                hermes_types::redaction::sanitize_error_text(&format!(
+                    "telegram sendMessage failed: {e}"
+                ))
+            })?;
         let status = resp.status().as_u16();
         let val: Value = resp.json().await.unwrap_or_else(|_| json!({}));
         Ok((status, val))
@@ -194,13 +202,23 @@ impl PlatformAdapter for TelegramAdapter {
         true
     }
 
+    fn is_polling_adapter(&self) -> bool {
+        true
+    }
+
+    async fn poll_inbound(&self, timeout_secs: u64) -> Result<Vec<MessageEvent>, String> {
+        self.poll_updates(timeout_secs).await
+    }
+
     async fn connect(&self) -> Result<(), String> {
         let resp = self
             .client
             .get(self.endpoint("getMe"))
             .send()
             .await
-            .map_err(|e| format!("telegram getMe failed: {e}"))?;
+            .map_err(|e| {
+                hermes_types::redaction::sanitize_error_text(&format!("telegram getMe failed: {e}"))
+            })?;
         if !resp.status().is_success() {
             return Err(format!("telegram getMe returned HTTP {}", resp.status()));
         }
@@ -277,7 +295,11 @@ impl PlatformAdapter for TelegramAdapter {
             .json(&json!({ "chat_id": chat_id, "action": "typing" }))
             .send()
             .await
-            .map_err(|e| format!("telegram sendChatAction failed: {e}"))?;
+            .map_err(|e| {
+                hermes_types::redaction::sanitize_error_text(&format!(
+                    "telegram sendChatAction failed: {e}"
+                ))
+            })?;
         Ok(())
     }
 }

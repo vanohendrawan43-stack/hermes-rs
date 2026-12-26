@@ -3,9 +3,10 @@
 use std::collections::VecDeque;
 
 use chrono::Utc;
+use hermes_types::traits::{RuntimeTelemetryEvent, TelemetrySink};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -93,5 +94,34 @@ impl DashboardTelemetryHub {
 
     pub fn subscribe(&self) -> broadcast::Receiver<TelemetryEvent> {
         self.tx.subscribe()
+    }
+}
+
+impl TelemetrySink for DashboardTelemetryHub {
+    fn emit(&self, event: RuntimeTelemetryEvent) {
+        let kind = match event.kind.as_str() {
+            "turn_start" => TelemetryEventKind::TurnStart,
+            "turn_end" => TelemetryEventKind::TurnEnd,
+            "llm_latency" => TelemetryEventKind::LlmLatency,
+            "tool_call" => TelemetryEventKind::ToolCall,
+            "subagent_wave" => TelemetryEventKind::SubagentWave,
+            "budget_warning" => TelemetryEventKind::BudgetWarning,
+            "approval_requested" => TelemetryEventKind::ApprovalRequested,
+            "approval_resolved" => TelemetryEventKind::ApprovalResolved,
+            _ => TelemetryEventKind::TurnStart,
+        };
+        let payload = json!({
+            "raw_kind": event.kind,
+            "detail": event.detail,
+            "cost_usd": event.cost_usd,
+        });
+        DashboardTelemetryHub::emit(
+            self,
+            event.session_id.unwrap_or_else(|| "system".to_string()),
+            kind,
+            event.detail,
+            event.latency_ms,
+            payload,
+        );
     }
 }

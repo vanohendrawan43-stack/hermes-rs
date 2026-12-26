@@ -11,7 +11,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use hermes_types::traits::{ApprovalGate, Tool, ToolContext, ToolDispatcher};
+use hermes_types::traits::{
+    ApprovalGate, RuntimeTelemetryEvent, TelemetrySink, Tool, ToolContext, ToolDispatcher,
+};
 use hermes_types::wire::{ToolCall, ToolDefinition, ToolResult};
 use hermes_types::{HermesError, Result};
 use parking_lot::RwLock;
@@ -41,6 +43,7 @@ pub struct ToolRegistry {
     dynamic_toolsets: RwLock<BTreeMap<String, Vec<String>>>,
     availability_cache: RwLock<HashMap<String, (bool, Instant)>>,
     approval_gate: RwLock<Option<Arc<dyn ApprovalGate>>>,
+    telemetry: RwLock<Option<Arc<dyn TelemetrySink>>>,
 }
 
 impl Default for ToolRegistry {
@@ -56,11 +59,16 @@ impl ToolRegistry {
             dynamic_toolsets: RwLock::new(BTreeMap::new()),
             availability_cache: RwLock::new(HashMap::new()),
             approval_gate: RwLock::new(None),
+            telemetry: RwLock::new(None),
         }
     }
 
     pub fn set_approval_gate(&self, gate: Arc<dyn ApprovalGate>) {
         *self.approval_gate.write() = Some(gate);
+    }
+
+    pub fn set_telemetry(&self, sink: Arc<dyn TelemetrySink>) {
+        *self.telemetry.write() = Some(sink);
     }
 
     /// Register a tool. Rejects cross-toolset shadowing unless `allow_override == true`.
@@ -228,9 +236,25 @@ impl ToolDispatcher for ToolRegistry {
     }
 
     async fn dispatch(&self, call: &ToolCall, ctx: &ToolContext) -> Result<ToolResult> {
+        let started = Instant::now();
         let parsed: Value = serde_json::from_str(&call.function.arguments)
             .unwrap_or_else(|_| Value::Object(serde_json::Map::new()));
-        self.dispatch_inner(&call.function.name, parsed, ctx).await
+        let res = self.dispatch_inner(&call.function.name, parsed, ctx).await;
+        if let Some(sink) = self.telemetry.read().clone() {
+            let ok = res.as_ref().is_ok_and(|r| !r.is_error);
+            sink.emit(RuntimeTelemetryEvent {
+                kind: "tool_call".to_string(),
+                session_id: Some(ctx.session_id.clone()),
+                detail: format!(
+                    "tool={} status={}",
+                    call.function.name,
+                    if ok { "ok" } else { "error" }
+                ),
+                latency_ms: Some(started.elapsed().as_millis() as u64),
+                cost_usd: None,
+            });
+        }
+        res
     }
 
     async fn execute_batch(

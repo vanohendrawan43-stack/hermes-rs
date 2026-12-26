@@ -271,3 +271,23 @@ pub trait BudgetChecker: Send + Sync {
     /// Return current spend snapshot for status displays (`hermes usage` / `/usage`).
     fn snapshot(&self, session_id: Option<&str>, profile: &str) -> BudgetSnapshot;
 }
+
+// =============================================================================
+// TelemetrySink (Wave 2A — Acyclic Live Telemetry Event Bus)
+// =============================================================================
+
+/// Normalized live runtime telemetry event emitted by `AIAgent`, `ToolRegistry`,
+/// `GatewayRunner`, and `CronRunner`, and consumed by `DashboardTelemetryHub`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RuntimeTelemetryEvent {
+    pub kind: String,
+    pub session_id: Option<String>,
+    pub detail: String,
+    pub latency_ms: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+/// Acyclic sink trait implemented by `hermes-dashboard::telemetry::DashboardTelemetryHub`.
+pub trait TelemetrySink: Send + Sync {
+    fn emit(&self, event: RuntimeTelemetryEvent);
+}

@@ -194,6 +194,14 @@ impl PlatformAdapter for SlackAdapter {
         4000
     }
 
+    fn is_polling_adapter(&self) -> bool {
+        self.app_token.is_some()
+    }
+
+    async fn poll_inbound(&self, _timeout_secs: u64) -> Result<Vec<MessageEvent>, String> {
+        self.receive_socket_mode_events(1).await
+    }
+
     async fn connect(&self) -> Result<(), String> {
         let resp = self
             .client

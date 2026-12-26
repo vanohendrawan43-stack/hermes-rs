@@ -14,15 +14,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures::{SinkExt, StreamExt};
-use hermes_core::agent::AIAgent;
+use hermes_core::agent::{AIAgent, TurnEvent};
 use hermes_core::interrupt::InterruptController;
+use hermes_dashboard::approvals::DashboardApprovalQueue;
 use hermes_tools::builtin::desktop::DesktopUiBridge;
 use hermes_types::Result as HermesResult;
 use hermes_types::traits::ToolContext;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::net::TcpListener;
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
@@ -41,9 +43,10 @@ struct GatewaySession {
 /// Shared state for a running `TuiGatewayServer` and its `GatewayDesktopUiBridge`.
 pub struct TuiGatewayState {
     auth_token: String,
-    factory: AgentFactory,
+    factory: RwLock<AgentFactory>,
     sessions: Mutex<BTreeMap<String, GatewaySession>>,
     approvals: Mutex<BTreeMap<String, String>>,
+    approval_queue: RwLock<Option<Arc<DashboardApprovalQueue>>>,
     event_tx: broadcast::Sender<String>,
 }
 
@@ -52,11 +55,22 @@ impl TuiGatewayState {
         let (event_tx, _) = broadcast::channel(256);
         Self {
             auth_token: auth_token.into(),
-            factory,
+            factory: RwLock::new(factory),
             sessions: Mutex::new(BTreeMap::new()),
             approvals: Mutex::new(BTreeMap::new()),
+            approval_queue: RwLock::new(None),
             event_tx,
         }
+    }
+
+    /// Replace the `AgentFactory` (used to inject `GatewayDesktopUiBridge` after server creation).
+    pub fn set_factory(&self, factory: AgentFactory) {
+        *self.factory.write() = factory;
+    }
+
+    /// Attach a `DashboardApprovalQueue` so `approval.respond` resolves live pending approvals.
+    pub fn set_approval_queue(&self, queue: Arc<DashboardApprovalQueue>) {
+        *self.approval_queue.write() = Some(queue);
     }
 
     /// Broadcast a JSON-RPC 2.0 notification frame to all connected WebSocket clients.
@@ -84,7 +98,11 @@ impl TuiGatewayState {
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("gw_{}", &Uuid::new_v4().simple().to_string()[..8]));
                 let model_opt = params.get("model").and_then(Value::as_str);
-                match (self.factory)(&id_str, model_opt) {
+                let created = {
+                    let factory = self.factory.read();
+                    (factory)(&id_str, model_opt)
+                };
+                match created {
                     Ok(agent) => {
                         let model = agent.config.model.clone();
                         let interrupts = Arc::clone(&agent.interrupts);
@@ -129,13 +147,95 @@ impl TuiGatewayState {
                 let agent_opt = self.sessions.lock().get(sid).map(|s| Arc::clone(&s.agent));
 
                 if let Some(agent_arc) = agent_opt {
-                    let mut agent = agent_arc.lock().await;
-                    match agent.run_conversation(prompt).await {
+                    let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<TurnEvent>();
+                    let event_tx = self.event_tx.clone();
+                    let sid_owned = sid.to_string();
+                    let streamed_any = Arc::new(AtomicBool::new(false));
+                    let streamed_flag = Arc::clone(&streamed_any);
+
+                    let forwarder = tokio::spawn(async move {
+                        while let Some(ev) = ev_rx.recv().await {
+                            let frame = match ev {
+                                TurnEvent::TextDelta(delta) => {
+                                    streamed_flag.store(true, Ordering::SeqCst);
+                                    Some((
+                                        "turn.delta",
+                                        json!({ "session_id": sid_owned, "delta": delta }),
+                                    ))
+                                }
+                                TurnEvent::ThinkingDelta(delta) => Some((
+                                    "turn.thinking",
+                                    json!({ "session_id": sid_owned, "delta": delta }),
+                                )),
+                                TurnEvent::ToolStarted {
+                                    call_id,
+                                    name,
+                                    args_preview,
+                                } => Some((
+                                    "tool.started",
+                                    json!({
+                                        "session_id": sid_owned,
+                                        "call_id": call_id,
+                                        "name": name,
+                                        "args_preview": args_preview,
+                                    }),
+                                )),
+                                TurnEvent::ToolFinished {
+                                    call_id,
+                                    name,
+                                    ok,
+                                    latency_ms,
+                                } => Some((
+                                    "tool.finished",
+                                    json!({
+                                        "session_id": sid_owned,
+                                        "call_id": call_id,
+                                        "name": name,
+                                        "ok": ok,
+                                        "latency_ms": latency_ms,
+                                    }),
+                                )),
+                                TurnEvent::SubagentUpdate { id, role, status } => Some((
+                                    "subagent.update",
+                                    json!({
+                                        "session_id": sid_owned,
+                                        "id": id,
+                                        "role": role,
+                                        "status": status,
+                                    }),
+                                )),
+                                TurnEvent::TurnFinished { .. } | TurnEvent::TurnError(_) => None,
+                            };
+                            if let Some((method, params)) = frame {
+                                let msg = json!({
+                                    "jsonrpc": "2.0",
+                                    "method": method,
+                                    "params": params,
+                                });
+                                let _ = event_tx.send(msg.to_string());
+                            }
+                        }
+                    });
+
+                    let run_res = {
+                        let mut agent = agent_arc.lock().await;
+                        agent.set_turn_events(Some(ev_tx));
+                        let res = agent.run_conversation(prompt).await;
+                        agent.set_turn_events(None);
+                        res
+                    };
+                    let _ = forwarder.await;
+
+                    match run_res {
                         Ok(outcome) => {
-                            self.broadcast_notification(
-                                "turn.delta",
-                                json!({ "session_id": sid, "delta": outcome.final_text }),
-                            );
+                            if !streamed_any.load(Ordering::SeqCst)
+                                && !outcome.final_text.is_empty()
+                            {
+                                self.broadcast_notification(
+                                    "turn.delta",
+                                    json!({ "session_id": sid, "delta": outcome.final_text }),
+                                );
+                            }
                             self.broadcast_notification(
                                 "turn.completed",
                                 json!({
@@ -217,6 +317,12 @@ impl TuiGatewayState {
                 self.approvals
                     .lock()
                     .insert(req_id.to_string(), decision.to_string());
+                if let Some(queue) = self.approval_queue.read().as_ref() {
+                    let allow = decision.eq_ignore_ascii_case("allow")
+                        || decision.eq_ignore_ascii_case("allow_once")
+                        || decision.eq_ignore_ascii_case("allow_session");
+                    let _ = queue.resolve(req_id, if allow { "allow" } else { "deny" });
+                }
                 self.broadcast_notification(
                     "approval.resolved",
                     json!({ "request_id": req_id, "decision": decision }),
@@ -356,6 +462,7 @@ impl TuiGatewayServer {
                     }
 
                     let mut rx_events = st.event_tx.subscribe();
+                    let (rpc_reply_tx, mut rpc_reply_rx) = mpsc::unbounded_channel::<String>();
                     loop {
                         tokio::select! {
                             incoming = ws_rx.next() => {
@@ -363,14 +470,21 @@ impl TuiGatewayServer {
                                 match msg {
                                     WsMessage::Text(txt) => {
                                         if let Ok(req_val) = serde_json::from_str::<Value>(&txt) {
-                                            let reply = st.dispatch_rpc(&req_val).await;
-                                            if ws_tx.send(WsMessage::Text(reply.to_string().into())).await.is_err() {
-                                                break;
-                                            }
+                                            let st_rpc = Arc::clone(&st);
+                                            let reply_tx = rpc_reply_tx.clone();
+                                            tokio::spawn(async move {
+                                                let reply = st_rpc.dispatch_rpc(&req_val).await;
+                                                let _ = reply_tx.send(reply.to_string());
+                                            });
                                         }
                                     }
                                     WsMessage::Close(_) => break,
                                     _ => {}
+                                }
+                            }
+                            Some(reply_frame) = rpc_reply_rx.recv() => {
+                                if ws_tx.send(WsMessage::Text(reply_frame.into())).await.is_err() {
+                                    break;
                                 }
                             }
                             ev = rx_events.recv() => {

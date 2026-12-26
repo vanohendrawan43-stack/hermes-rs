@@ -54,10 +54,12 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
     let has_subagents = !app.subagent_dock.is_empty();
     let composer_lines = (app.composer.buffer.lines().count().max(1) + 2).min(8) as u16;
 
-    let mut constraints = vec![
-        Constraint::Length(1), // Header / status bar
-        Constraint::Min(5),    // Transcript viewport
-    ];
+    let show_statusbar = app.slash_state.statusbar;
+    let mut constraints = Vec::new();
+    if show_statusbar {
+        constraints.push(Constraint::Length(1)); // Header / status bar
+    }
+    constraints.push(Constraint::Min(5)); // Transcript viewport
     if has_tool_lane {
         constraints.push(Constraint::Length((app.tool_lane.len() as u16 + 2).min(6)));
     }
@@ -76,30 +78,52 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
 
     let mut idx = 0usize;
 
-    // 1. Header bar.
-    let header_text = format!(
-        " {} | model: {} | skin: {} | session: {} | yolo: {} ",
-        app.skin.agent_name,
-        app.slash_state.model,
-        app.skin.name,
-        app.slash_state.session_id,
-        if app.slash_state.yolo { "ON" } else { "OFF" }
-    );
-    let header = Paragraph::new(header_text).style(
-        Style::default()
-            .bg(status_bg)
-            .fg(status_fg)
-            .add_modifier(Modifier::BOLD),
-    );
-    frame.render_widget(header, chunks[idx]);
-    idx += 1;
+    // 1. Header bar (toggled by `/statusbar`).
+    if show_statusbar {
+        let mut flags = Vec::new();
+        if app.slash_state.yolo {
+            flags.push("yolo:ON");
+        }
+        if app.slash_state.paused {
+            flags.push("PAUSED");
+        }
+        if app.slash_state.muted {
+            flags.push("MUTED");
+        }
+        let flag_str = if flags.is_empty() {
+            "yolo:OFF".to_string()
+        } else {
+            flags.join(" ")
+        };
+        let header_text = format!(
+            " {} | model: {} | skin: {} | session: {} | {} ",
+            app.skin.agent_name,
+            app.slash_state.model,
+            app.skin.name,
+            app.slash_state.session_id,
+            flag_str
+        );
+        let header = Paragraph::new(header_text).style(
+            Style::default()
+                .bg(status_bg)
+                .fg(status_fg)
+                .add_modifier(Modifier::BOLD),
+        );
+        frame.render_widget(header, chunks[idx]);
+        idx += 1;
+    }
 
-    // 2. Transcript + streaming + `<think>` preview.
+    // 2. Transcript + streaming + `<think>` preview (respects `/timestamps`).
     let mut lines: Vec<Line<'_>> = Vec::new();
+    let ts_prefix = if app.slash_state.timestamps {
+        format!("[{}] ", chrono::Local::now().format("%H:%M"))
+    } else {
+        String::new()
+    };
     for entry in &app.transcript {
         if let Some(ref think) = entry.thinking {
             lines.push(Line::from(Span::styled(
-                format!("[think] {think}"),
+                format!("{ts_prefix}[think] {think}"),
                 Style::default()
                     .fg(Color::DarkGray)
                     .add_modifier(Modifier::ITALIC),
@@ -107,7 +131,7 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
         }
         lines.push(Line::from(vec![
             Span::styled(
-                format!("[{}] ", entry.role),
+                format!("{ts_prefix}[{}] ", entry.role),
                 Style::default().fg(accent).add_modifier(Modifier::BOLD),
             ),
             Span::raw(entry.text.clone()),

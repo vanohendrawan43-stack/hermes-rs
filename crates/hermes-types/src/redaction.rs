@@ -212,6 +212,11 @@ static BEARER_HEADER_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)(Authorization\s*:\s*Bearer\s+)(\S+)").expect("valid static bearer regex")
 });
 
+static TELEGRAM_BOT_URL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    #[allow(clippy::expect_used)]
+    Regex::new(r"(/bot)([^/\s?]+)(/)").expect("valid static telegram bot url regex")
+});
+
 /// Mask a secret token for logs:
 /// - `< 18` chars → `***`
 /// - `>= 18` chars → `<first 6>...<last 4>`
@@ -375,6 +380,12 @@ impl Redactor {
             })
             .into_owned();
 
+        out = TELEGRAM_BOT_URL_RE
+            .replace_all(&out, |caps: &regex::Captures<'_>| {
+                format!("{}{}{}", &caps[1], mask_fn(&caps[2]), &caps[3])
+            })
+            .into_owned();
+
         out
     }
 
@@ -383,10 +394,26 @@ impl Redactor {
         if !self.enabled {
             return value.clone();
         }
-        self.redact_json_inner(value, mode, 0)
+        self.redact_json_inner(value, mode, 0, false)
     }
 
-    fn redact_json_inner(&self, value: &Value, mode: RedactMode, depth: usize) -> Value {
+    /// Recursively redact a JSON value AND mask any object fields whose keys look like secrets
+    /// (`api_key`, `access_token`, `refresh_token`, `bearer_token`, `password`, `secret`,
+    /// `authorization`, `client_key`, or entries under `env`/`default_headers`/`extra_headers`).
+    pub fn redact_json_secrets(&self, value: &Value) -> Value {
+        if !self.enabled {
+            return value.clone();
+        }
+        self.redact_json_inner(value, RedactMode::Standard, 0, true)
+    }
+
+    fn redact_json_inner(
+        &self,
+        value: &Value,
+        mode: RedactMode,
+        depth: usize,
+        key_aware: bool,
+    ) -> Value {
         if depth >= REDACT_WALK_MAX_DEPTH {
             return Value::String(REDACT_WALK_DEPTH_MARKER.to_string());
         }
@@ -394,17 +421,86 @@ impl Redactor {
             Value::String(s) => Value::String(self.redact_text_with_mode(s, mode)),
             Value::Array(arr) => Value::Array(
                 arr.iter()
-                    .map(|v| self.redact_json_inner(v, mode, depth + 1))
+                    .map(|v| self.redact_json_inner(v, mode, depth + 1, key_aware))
                     .collect(),
             ),
             Value::Object(map) => Value::Object(
                 map.iter()
-                    .map(|(k, v)| (k.clone(), self.redact_json_inner(v, mode, depth + 1)))
+                    .map(|(k, v)| {
+                        let next_val = if key_aware && is_secret_json_key(k) {
+                            redact_secret_subtree(v, depth + 1)
+                        } else {
+                            self.redact_json_inner(v, mode, depth + 1, key_aware)
+                        };
+                        (k.clone(), next_val)
+                    })
                     .collect(),
             ),
             other => other.clone(),
         }
     }
+}
+
+fn is_secret_json_key(key: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "api_key"
+            | "access_token"
+            | "refresh_token"
+            | "id_token"
+            | "bearer_token"
+            | "client_secret"
+            | "client_key"
+            | "password"
+            | "passwd"
+            | "secret"
+            | "token"
+            | "authorization"
+            | "x-api-key"
+            | "xi-api-key"
+            | "env"
+            | "default_headers"
+            | "extra_headers"
+            | "headers"
+    ) || lower.ends_with("_api_key")
+        || lower.ends_with("_token")
+        || lower.ends_with("_secret")
+        || lower.ends_with("_password")
+}
+
+fn redact_secret_subtree(value: &Value, depth: usize) -> Value {
+    if depth >= REDACT_WALK_MAX_DEPTH {
+        return Value::String(REDACT_WALK_DEPTH_MARKER.to_string());
+    }
+    match value {
+        Value::String(s) if !s.trim().is_empty() && !is_redaction_marker(s) => {
+            Value::String(mask_token(s))
+        }
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), redact_secret_subtree(v, depth + 1)))
+                .collect(),
+        ),
+        Value::Array(arr) => Value::Array(
+            arr.iter()
+                .map(|v| redact_secret_subtree(v, depth + 1))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Sanitize any error/URL string by redacting bot tokens, query passwords, and vendor keys.
+pub fn sanitize_error_text(text: &str) -> String {
+    Redactor::new(true).redact_text(text)
+}
+
+/// Emit a structured, automatically secret-redacted diagnostic line to `stderr` (`journalctl`-ready).
+pub fn log_stderr(level: &str, component: &str, message: &str) {
+    let safe = Redactor::new(true).redact_text(message);
+    let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    eprintln!("[{ts} {level} {component}] {safe}");
 }
 
 fn is_redaction_marker(val: &str) -> bool {

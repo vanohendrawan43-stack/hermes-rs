@@ -27,9 +27,11 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::GatewayAgentFactory;
+use crate::daemon::GatewayRunner;
 use crate::platforms::{
     HttpRequest, constant_time_eq, read_http_request, write_http_response, write_sse_response,
 };
+use crate::session::Platform;
 
 pub const DEFAULT_API_SERVER_PORT: u16 = 8642;
 pub const MAX_API_BODY_BYTES: usize = 8 * 1024 * 1024;
@@ -59,6 +61,7 @@ pub struct ApiServerConfig {
     pub default_model: String,
     pub served_profiles: HashSet<String>,
     pub dashboard: Option<Arc<DashboardState>>,
+    pub gateway: Option<Arc<GatewayRunner>>,
 }
 
 impl Default for ApiServerConfig {
@@ -70,6 +73,7 @@ impl Default for ApiServerConfig {
             default_model: "hermes-agent".to_string(),
             served_profiles: profiles,
             dashboard: None,
+            gateway: None,
         }
     }
 }
@@ -259,6 +263,72 @@ async fn handle_api_request(
     {
         let _ = write_http_response(stream, resp.status, resp.content_type, &[], &resp.body).await;
         return;
+    }
+
+    // Unified Platform HTTP Webhook routes (`/webhooks/<platform>`).
+    if let Some(plat_slug) = path.strip_prefix("/webhooks/")
+        && let Some(ref gw) = state.config.gateway
+    {
+        let platform_opt = match plat_slug
+            .trim_end_matches('/')
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "whatsapp-cloud" | "whatsapp_cloud" => Some(Platform::WhatsappCloud),
+            "sms" | "twilio" => Some(Platform::Sms),
+            "bluebubbles" => Some(Platform::Bluebubbles),
+            "teams" => Some(Platform::Teams),
+            "google-chat" | "google_chat" => Some(Platform::GoogleChat),
+            "line" => Some(Platform::Line),
+            "a2a" => Some(Platform::A2a),
+            "buzz" => Some(Platform::Buzz),
+            "photon" => Some(Platform::Photon),
+            "raft" => Some(Platform::Raft),
+            _ => None,
+        };
+        if let Some(platform) = platform_opt {
+            let query_str: String = req
+                .query
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            let headers_map: std::collections::HashMap<String, String> = req
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            match gw.handle_platform_webhook(
+                platform,
+                &req.method,
+                &query_str,
+                &headers_map,
+                &req.body,
+            ) {
+                Ok(res) => {
+                    let _ = write_http_response(
+                        stream,
+                        res.http_status,
+                        &res.content_type,
+                        &[],
+                        res.response_body.as_bytes(),
+                    )
+                    .await;
+                }
+                Err(e) => {
+                    hermes_types::redaction::log_stderr(
+                        "WARN",
+                        "webhook",
+                        &format!("webhook /webhooks/{plat_slug} rejected: {e}"),
+                    );
+                    let body = json!({ "error": e }).to_string();
+                    let _ =
+                        write_http_response(stream, 403, "application/json", &[], body.as_bytes())
+                            .await;
+                }
+            }
+            return;
+        }
     }
 
     // Bearer authentication check when `api_key` is configured.

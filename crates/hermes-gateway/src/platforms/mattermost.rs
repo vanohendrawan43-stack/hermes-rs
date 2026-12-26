@@ -152,6 +152,14 @@ impl PlatformAdapter for MattermostAdapter {
         16_383
     }
 
+    fn is_polling_adapter(&self) -> bool {
+        true
+    }
+
+    async fn poll_inbound(&self, _timeout_secs: u64) -> Result<Vec<MessageEvent>, String> {
+        self.receive_ws_events(1).await
+    }
+
     async fn connect(&self) -> Result<(), String> {
         Ok(())
     }

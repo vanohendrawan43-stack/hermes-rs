@@ -149,6 +149,14 @@ impl PlatformAdapter for WhatsAppBaileysAdapter {
         4096
     }
 
+    fn is_polling_adapter(&self) -> bool {
+        true
+    }
+
+    async fn poll_inbound(&self, _timeout_secs: u64) -> Result<Vec<MessageEvent>, String> {
+        self.poll_bridge_events().await
+    }
+
     async fn connect(&self) -> Result<(), String> {
         self.spawn_bridge()?;
         Ok(())

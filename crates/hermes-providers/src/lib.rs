@@ -167,7 +167,18 @@ pub trait ProviderTransport: Send + Sync {
 /// Collect a `TransportStream` into a `CompletionResponse`, assembling text,
 /// reasoning, Anthropic signed/redacted thinking blocks, Responses API opaque
 /// reasoning items, tool calls (via `ToolCallAccumulator`), and token usage.
-pub async fn collect_stream(mut stream: TransportStream) -> ProviderResult<CompletionResponse> {
+pub async fn collect_stream(stream: TransportStream) -> ProviderResult<CompletionResponse> {
+    collect_stream_with_observer(stream, |_| {}).await
+}
+
+/// Same as `collect_stream`, invoking `observer(&event)` live for each `StreamEvent` as it arrives.
+pub async fn collect_stream_with_observer<F>(
+    mut stream: TransportStream,
+    mut observer: F,
+) -> ProviderResult<CompletionResponse>
+where
+    F: FnMut(&StreamEvent),
+{
     let mut text = String::new();
     let mut reasoning = String::new();
     let mut thinking_sig = String::new();
@@ -179,6 +190,7 @@ pub async fn collect_stream(mut stream: TransportStream) -> ProviderResult<Compl
 
     while let Some(item) = stream.next().await {
         let event = item?;
+        observer(&event);
         match event {
             StreamEvent::TextDelta { text: delta } => text.push_str(&delta),
             StreamEvent::ReasoningDelta { text: delta } => reasoning.push_str(&delta),

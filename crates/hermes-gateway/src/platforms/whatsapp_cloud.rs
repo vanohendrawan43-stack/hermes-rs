@@ -168,6 +168,53 @@ impl PlatformAdapter for WhatsAppCloudAdapter {
         4096
     }
 
+    fn handle_webhook(
+        &self,
+        method: &str,
+        query: &str,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> Result<crate::adapter::WebhookDispatchResult, String> {
+        if method.eq_ignore_ascii_case("GET") {
+            let mut mode = "";
+            let mut token = "";
+            let mut challenge = "";
+            for pair in query.split('&') {
+                if let Some((k, v)) = pair.split_once('=') {
+                    match k {
+                        "hub.mode" => mode = v,
+                        "hub.verify_token" => token = v,
+                        "hub.challenge" => challenge = v,
+                        _ => {}
+                    }
+                }
+            }
+            let verified = self.verify_challenge(mode, token, challenge)?;
+            return Ok(crate::adapter::WebhookDispatchResult {
+                http_status: 200,
+                content_type: "text/plain".to_string(),
+                response_body: verified.to_string(),
+                events: Vec::new(),
+            });
+        }
+        if self.app_secret.is_some() {
+            let sig = headers
+                .get("x-hub-signature-256")
+                .map(String::as_str)
+                .unwrap_or("");
+            self.verify_signature(body, sig)?;
+        }
+        let val: Value =
+            serde_json::from_slice(body).map_err(|e| format!("whatsapp_cloud JSON: {e}"))?;
+        let events = Self::parse_webhook_payload(&val);
+        Ok(crate::adapter::WebhookDispatchResult {
+            http_status: 200,
+            content_type: "application/json".to_string(),
+            response_body: r#"{"ok":true}"#.to_string(),
+            events,
+        })
+    }
+
     async fn connect(&self) -> Result<(), String> {
         Ok(())
     }

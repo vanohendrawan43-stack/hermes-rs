@@ -517,7 +517,13 @@ impl CronRunner {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
-                        let _ = runner.run_tick(Utc::now()).await;
+                        if let Err(e) = runner.run_tick(Utc::now()).await {
+                            hermes_types::redaction::log_stderr(
+                                "ERROR",
+                                "cron",
+                                &format!("cron tick failed: {e}"),
+                            );
+                        }
                     }
                 }
             }

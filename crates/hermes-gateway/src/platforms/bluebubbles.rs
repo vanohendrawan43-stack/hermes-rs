@@ -113,6 +113,24 @@ impl PlatformAdapter for BlueBubblesAdapter {
         Ok(())
     }
 
+    fn handle_webhook(
+        &self,
+        _method: &str,
+        _query: &str,
+        _headers: &std::collections::HashMap<String, String>,
+        body: &[u8],
+    ) -> Result<crate::adapter::WebhookDispatchResult, String> {
+        let val: Value =
+            serde_json::from_slice(body).map_err(|e| format!("bluebubbles webhook JSON: {e}"))?;
+        let events = Self::parse_webhook(&val).into_iter().collect();
+        Ok(crate::adapter::WebhookDispatchResult {
+            http_status: 200,
+            content_type: "application/json".to_string(),
+            response_body: r#"{"ok":true}"#.to_string(),
+            events,
+        })
+    }
+
     async fn send(
         &self,
         chat_id: &str,
@@ -137,7 +155,11 @@ impl PlatformAdapter for BlueBubblesAdapter {
                 }))
                 .send()
                 .await
-                .map_err(|e| format!("bluebubbles send failed: {e}"))?;
+                .map_err(|e| {
+                    hermes_types::redaction::sanitize_error_text(&format!(
+                        "bluebubbles send failed: {e}"
+                    ))
+                })?;
             if !resp.status().is_success() {
                 let status = resp.status();
                 let txt = resp.text().await.unwrap_or_default();

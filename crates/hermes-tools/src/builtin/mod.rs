@@ -264,3 +264,15 @@ pub fn register_wasm_plugins_from_dir(
     }
     Ok(registered)
 }
+
+/// Replace `session_search` in `registry` with an instance wired to a custom `SemanticMemoryIndex`
+/// (e.g. `OpenAiCompatEmbeddingProvider` or custom RRF weights from `cfg.extensions.semantic`).
+pub fn register_semantic_search_tool(
+    registry: &ToolRegistry,
+    db: Arc<hermes_memory::sqlite::SessionDb>,
+    auxiliary_llm: Option<Arc<dyn hermes_types::traits::AuxiliaryLlm>>,
+    index: Arc<hermes_memory::semantic::SemanticMemoryIndex>,
+) -> Result<()> {
+    let tool = SessionSearchTool::new(db, auxiliary_llm).with_semantic_index(index);
+    registry.register(Arc::new(tool), false, true)
+}

@@ -218,6 +218,29 @@ impl PlatformAdapter for SmsAdapter {
         1600
     }
 
+    fn handle_webhook(
+        &self,
+        _method: &str,
+        _query: &str,
+        _headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> Result<crate::adapter::WebhookDispatchResult, String> {
+        let raw = std::str::from_utf8(body).unwrap_or("");
+        let mut params = BTreeMap::new();
+        for pair in raw.split('&') {
+            if let Some((k, v)) = pair.split_once('=') {
+                params.insert(k.to_string(), v.replace('+', " "));
+            }
+        }
+        let events = Self::parse_webhook_params(&params).into_iter().collect();
+        Ok(crate::adapter::WebhookDispatchResult {
+            http_status: 200,
+            content_type: "application/xml".to_string(),
+            response_body: "<Response></Response>".to_string(),
+            events,
+        })
+    }
+
     async fn connect(&self) -> Result<(), String> {
         Ok(())
     }

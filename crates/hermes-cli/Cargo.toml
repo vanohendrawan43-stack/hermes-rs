@@ -55,6 +55,7 @@ uuid.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+hermes-batch = { path = "../hermes-batch" }
 tempfile.workspace = true
 wiremock.workspace = true
 

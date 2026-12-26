@@ -202,6 +202,14 @@ impl PlatformAdapter for DiscordAdapter {
         2000
     }
 
+    fn is_polling_adapter(&self) -> bool {
+        true
+    }
+
+    async fn poll_inbound(&self, _timeout_secs: u64) -> Result<Vec<MessageEvent>, String> {
+        self.receive_gateway_events(1).await
+    }
+
     async fn connect(&self) -> Result<(), String> {
         let resp = self
             .client

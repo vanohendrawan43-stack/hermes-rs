@@ -12,12 +12,15 @@
 
 use std::time::{Duration, Instant};
 
-use hermes_providers::{CompletionRequest, CompletionResponse, ProviderError};
+use hermes_providers::{
+    CompletionRequest, CompletionResponse, ProviderError, collect_stream_with_observer,
+};
+use hermes_types::redaction::log_stderr;
 use hermes_types::session_rules::repair_message_sequence;
-use hermes_types::traits::{BudgetVerdict, ToolContext};
-use hermes_types::wire::{Message, MessageContent, Role, TokenUsage, ToolCall};
+use hermes_types::traits::{BudgetVerdict, RuntimeTelemetryEvent, ToolContext};
+use hermes_types::wire::{Message, MessageContent, Role, StreamEvent, TokenUsage, ToolCall};
 
-use crate::agent::{AIAgent, TurnOutcome};
+use crate::agent::{AIAgent, TurnEvent, TurnOutcome};
 use crate::compaction::ContextCompressor;
 use crate::sanitize::{repair_tool_call_arguments, strip_leaked_xml_tools, strip_think_blocks};
 use crate::state_machine::{
@@ -131,15 +134,72 @@ async fn run_conversation_inner(agent: &mut AIAgent, user_input: &str) -> CoreRe
         if let Some(ref guard) = agent.budget_guard {
             match guard.check_budget(&agent.session_id, "default", &agent.config.model) {
                 BudgetVerdict::HardStop { reason } => {
+                    if let Some(ref sink) = agent.telemetry {
+                        sink.emit(RuntimeTelemetryEvent {
+                            kind: "budget_warning".to_string(),
+                            session_id: Some(agent.session_id.clone()),
+                            detail: format!("budget hard stop: {reason}"),
+                            latency_ms: None,
+                            cost_usd: None,
+                        });
+                    }
+                    log_stderr("WARN", "budget", &format!("HardStop: {reason}"));
                     return Err(CoreError::BudgetExceeded(reason));
                 }
-                BudgetVerdict::DowngradeToModel { fallback_model, .. } => {
+                BudgetVerdict::DowngradeToModel {
+                    fallback_model,
+                    reason,
+                } => {
+                    if let Some(ref sink) = agent.telemetry {
+                        sink.emit(RuntimeTelemetryEvent {
+                            kind: "budget_warning".to_string(),
+                            session_id: Some(agent.session_id.clone()),
+                            detail: format!("budget downgrade -> {fallback_model}: {reason}"),
+                            latency_ms: None,
+                            cost_usd: None,
+                        });
+                    }
+                    log_stderr(
+                        "WARN",
+                        "budget",
+                        &format!("downgrading model to {fallback_model}: {reason}"),
+                    );
                     agent.config.model = fallback_model;
                 }
-                BudgetVerdict::Allow { .. } => {}
+                BudgetVerdict::Allow {
+                    warning: Some(w), ..
+                } => {
+                    if let Some(ref sink) = agent.telemetry {
+                        sink.emit(RuntimeTelemetryEvent {
+                            kind: "budget_warning".to_string(),
+                            session_id: Some(agent.session_id.clone()),
+                            detail: w.clone(),
+                            latency_ms: None,
+                            cost_usd: None,
+                        });
+                    }
+                    log_stderr("WARN", "budget", &w);
+                }
+                BudgetVerdict::Allow { warning: None, .. } => {}
             }
         }
 
+        if api_calls == 0
+            && let Some(ref sink) = agent.telemetry
+        {
+            sink.emit(RuntimeTelemetryEvent {
+                kind: "turn_start".to_string(),
+                session_id: Some(agent.session_id.clone()),
+                detail: format!(
+                    "model={} platform={}",
+                    agent.config.model, agent.config.platform
+                ),
+                latency_ms: None,
+                cost_usd: None,
+            });
+        }
+
+        let api_started = Instant::now();
         // Inner API retry & failover loop.
         let response = match call_api_with_retry(
             agent,
@@ -156,17 +216,57 @@ async fn run_conversation_inner(agent: &mut AIAgent, user_input: &str) -> CoreRe
                 drain_steers_into_messages(agent)?;
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                log_stderr(
+                    "ERROR",
+                    "core",
+                    &format!("API call failed (session={}): {e}", agent.session_id),
+                );
+                agent.emit_turn_event(TurnEvent::TurnError(e.to_string()));
+                return Err(e);
+            }
         };
+        let api_latency_ms = api_started.elapsed().as_millis() as u64;
 
+        let mut call_cost_usd: Option<f64> = None;
         if let Some(ref u) = response.usage {
             total_usage.accumulate(u);
-            if let Some(ref db) = agent.db {
-                let _ = db.record_usage(&agent.session_id, &agent.config.model, "provider", u);
+            if let Some(ref db) = agent.db
+                && let Err(e) =
+                    db.record_usage(&agent.session_id, &agent.config.model, "provider", u)
+            {
+                log_stderr(
+                    "WARN",
+                    "core",
+                    &format!("failed to record session usage: {e}"),
+                );
             }
             if let Some(ref guard) = agent.budget_guard {
-                let _ = guard.record_usage(&agent.session_id, "default", &agent.config.model, u);
+                match guard.record_usage(&agent.session_id, "default", &agent.config.model, u) {
+                    Ok(cost) => call_cost_usd = Some(cost),
+                    Err(e) => {
+                        log_stderr(
+                            "WARN",
+                            "budget",
+                            &format!("failed to record budget usage: {e}"),
+                        );
+                    }
+                }
             }
+        }
+        if let Some(ref sink) = agent.telemetry {
+            sink.emit(RuntimeTelemetryEvent {
+                kind: "llm_latency".to_string(),
+                session_id: Some(agent.session_id.clone()),
+                detail: format!(
+                    "model={} in={} out={}",
+                    agent.config.model,
+                    response.usage.map_or(0, |u| u.input_tokens),
+                    response.usage.map_or(0, |u| u.output_tokens),
+                ),
+                latency_ms: Some(api_latency_ms),
+                cost_usd: call_cost_usd,
+            });
         }
 
         let prompt_tokens = response.usage.map_or_else(
@@ -214,6 +314,23 @@ async fn run_conversation_inner(agent: &mut AIAgent, user_input: &str) -> CoreRe
                     is_background_review: false,
                 };
 
+                let tool_started_at = Instant::now();
+                for tc in &calls {
+                    let preview: String = tc.function.arguments.chars().take(120).collect();
+                    agent.emit_turn_event(TurnEvent::ToolStarted {
+                        call_id: tc.id.clone(),
+                        name: tc.function.name.clone(),
+                        args_preview: preview,
+                    });
+                    if tc.function.name == "delegate_task" {
+                        agent.emit_turn_event(TurnEvent::SubagentUpdate {
+                            id: tc.id.clone(),
+                            role: "subagent".to_string(),
+                            status: "running".to_string(),
+                        });
+                    }
+                }
+
                 let results = if let Some(ref dispatcher) = agent.tool_dispatcher {
                     dispatcher.execute_batch(&calls, &tool_ctx).await?
                 } else {
@@ -229,9 +346,24 @@ async fn run_conversation_inner(agent: &mut AIAgent, user_input: &str) -> CoreRe
                         })
                         .collect()
                 };
+                let tool_elapsed_ms = tool_started_at.elapsed().as_millis() as u64;
 
                 // Persist tool results in exact call order.
                 for (tc, (_cid, res)) in calls.iter().zip(results) {
+                    let ok = !res.is_error;
+                    agent.emit_turn_event(TurnEvent::ToolFinished {
+                        call_id: tc.id.clone(),
+                        name: tc.function.name.clone(),
+                        ok,
+                        latency_ms: tool_elapsed_ms,
+                    });
+                    if tc.function.name == "delegate_task" {
+                        agent.emit_turn_event(TurnEvent::SubagentUpdate {
+                            id: tc.id.clone(),
+                            role: "subagent".to_string(),
+                            status: if ok { "completed" } else { "failed" }.to_string(),
+                        });
+                    }
                     turn_tool_calls.push(tc.clone());
                     turn_tool_results.push((tc.function.name.clone(), res.content.as_text()));
                     let tool_msg =
@@ -339,8 +471,52 @@ async fn run_conversation_inner(agent: &mut AIAgent, user_input: &str) -> CoreRe
                         cost_usd: pricing.compute_cost_usd(&total_usage),
                         created_at: chrono::Utc::now().to_rfc3339(),
                     };
-                    let _ = store.record_trace(&rec);
+                    if let Err(e) = store.record_trace(&rec) {
+                        log_stderr(
+                            "WARN",
+                            "replay",
+                            &format!("failed to record replay trace: {e}"),
+                        );
+                    }
                 }
+
+                // Auto-index new messages into `ext_embeddings` when semantic memory is enabled.
+                if let Some(ref sem_idx) = agent.semantic_index {
+                    let idx = std::sync::Arc::clone(sem_idx);
+                    let sid = agent.session_id.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = idx.backfill_session(&sid).await {
+                            log_stderr(
+                                "WARN",
+                                "semantic",
+                                &format!("failed to backfill embeddings for session {sid}: {e}"),
+                            );
+                        }
+                    });
+                }
+
+                let final_pricing = hermes_memory::budget::resolve_model_pricing(
+                    &agent.config.model,
+                    &std::collections::BTreeMap::new(),
+                );
+                let final_cost_usd = final_pricing.compute_cost_usd(&total_usage);
+                if let Some(ref sink) = agent.telemetry {
+                    sink.emit(RuntimeTelemetryEvent {
+                        kind: "turn_end".to_string(),
+                        session_id: Some(agent.session_id.clone()),
+                        detail: format!(
+                            "model={} calls={} tools={}",
+                            agent.config.model, api_calls, tool_iterations
+                        ),
+                        latency_ms: Some(started.elapsed().as_millis() as u64),
+                        cost_usd: Some(final_cost_usd),
+                    });
+                }
+                agent.emit_turn_event(TurnEvent::TurnFinished {
+                    final_text: cleaned.clone(),
+                    tokens: total_usage.total_tokens(),
+                    cost_usd: final_cost_usd,
+                });
 
                 return Ok(TurnOutcome {
                     final_text: cleaned,
@@ -392,7 +568,27 @@ async fn call_api_with_retry(
         req.session_id = Some(agent.session_id.clone());
 
         *api_calls += 1;
-        match transport.complete(req, req_token).await {
+        let stream_res = match transport.stream(req, req_token).await {
+            Ok(stream) => {
+                let tx_opt = agent.turn_events.clone();
+                collect_stream_with_observer(stream, |ev| {
+                    if let Some(ref tx) = tx_opt {
+                        match ev {
+                            StreamEvent::TextDelta { text } if !text.is_empty() => {
+                                let _ = tx.send(TurnEvent::TextDelta(text.clone()));
+                            }
+                            StreamEvent::ReasoningDelta { text } if !text.is_empty() => {
+                                let _ = tx.send(TurnEvent::ThinkingDelta(text.clone()));
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+            }
+            Err(e) => Err(e),
+        };
+        match stream_res {
             Ok(resp) => return Ok(ApiAttempt::Response(Box::new(resp))),
             Err(ProviderError::Cancelled) => {
                 if agent.interrupts.is_interrupted() {

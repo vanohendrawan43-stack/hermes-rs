@@ -63,6 +63,15 @@ impl SendResult {
     }
 }
 
+/// Result returned by a webhook-driven `PlatformAdapter::handle_webhook`.
+#[derive(Debug, Clone, Default)]
+pub struct WebhookDispatchResult {
+    pub http_status: u16,
+    pub content_type: String,
+    pub response_body: String,
+    pub events: Vec<MessageEvent>,
+}
+
 /// Async trait implemented by all gateway platform adapters (API server, Webhook, MS Graph,
 /// Relay, and Core/Extended messaging platforms in Fase 8C–8D).
 #[async_trait]
@@ -73,6 +82,12 @@ pub trait PlatformAdapter: Send + Sync {
     }
     fn uses_utf16_length(&self) -> bool {
         self.platform() == Platform::Telegram
+    }
+
+    /// Returns `true` for polling / WebSocket / TCP adapters that `GatewayRunner` should
+    /// continuously poll via `poll_inbound`.
+    fn is_polling_adapter(&self) -> bool {
+        false
     }
 
     async fn connect(&self) -> Result<(), String>;
@@ -86,6 +101,25 @@ pub trait PlatformAdapter: Send + Sync {
 
     async fn send_typing(&self, _chat_id: &str) -> Result<(), String> {
         Ok(())
+    }
+
+    /// Poll or read the next batch of inbound messages (used by `GatewayRunner` inbound loops).
+    async fn poll_inbound(&self, _timeout_secs: u64) -> Result<Vec<MessageEvent>, String> {
+        Ok(Vec::new())
+    }
+
+    /// Handle an inbound HTTP webhook request for webhook-driven adapters.
+    fn handle_webhook(
+        &self,
+        _method: &str,
+        _query: &str,
+        _headers: &HashMap<String, String>,
+        _body: &[u8],
+    ) -> Result<WebhookDispatchResult, String> {
+        Err(format!(
+            "platform '{}' does not accept HTTP webhooks",
+            self.platform().as_str()
+        ))
     }
 
     /// Chunk `content` respecting this adapter's length limit and length unit (UTF-16 for Telegram).

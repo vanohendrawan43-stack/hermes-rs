@@ -13,18 +13,24 @@
   body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--text); }
   header { display: flex; justify-content: space-between; align-items: center; padding: 14px 20px; border-bottom: 1px solid var(--border); background: var(--panel); }
   header h1 { margin: 0; font-size: 16px; letter-spacing: 0.4px; color: var(--accent); }
-  nav { display: flex; gap: 8px; padding: 10px 20px; border-bottom: 1px solid var(--border); }
+  nav { display: flex; gap: 8px; padding: 10px 20px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
   nav button { background: transparent; border: 1px solid var(--border); color: var(--text); padding: 6px 12px; border-radius: 6px; cursor: pointer; }
   nav button.active { background: var(--accent); color: #071217; border-color: var(--accent); font-weight: 600; }
   main { padding: 18px 20px; max-width: 1200px; margin: 0 auto; }
   .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; margin-bottom: 16px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 12px; }
+  .metric-card { background: #0a0e16; border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
   .metric { font-size: 22px; font-weight: 700; color: var(--accent); }
   .muted { color: var(--muted); font-size: 12px; }
   textarea, input { width: 100%; background: #0a0e16; color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 8px; font-family: ui-monospace, monospace; }
   pre { background: #0a0e16; padding: 10px; border-radius: 6px; overflow-x: auto; font-size: 12px; }
   .btn { background: var(--accent); color: #071217; border: none; padding: 7px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
-  .btn-danger { background: var(--danger); color: #fff; }
+  .btn-danger { background: var(--danger); color: #fff; border: none; padding: 7px 14px; border-radius: 6px; font-weight: 600; cursor: pointer; }
+  .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 13px; }
+  .banner-error { background: rgba(248, 113, 113, 0.16); border: 1px solid var(--danger); color: #fecaca; }
+  .banner-ok { background: rgba(94, 234, 212, 0.12); border: 1px solid var(--accent); color: var(--accent); }
+  .row { display: flex; gap: 8px; align-items: center; margin-top: 8px; flex-wrap: wrap; }
+  .item-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 10px; border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; background: #0a0e16; }
   .hidden { display: none; }
 </style>
 </head>
@@ -45,6 +51,7 @@
   <button onclick="showTab('cron', this)">Cron &amp; Approvals</button>
 </nav>
 <main>
+  <div id="statusBanner" class="banner hidden"></div>
   <section id="tab-telemetry" class="card">
     <h3>Live Trace Waterfall (SSE)</h3>
     <div id="eventsLog" class="muted">Waiting for telemetry events...</div>
@@ -58,17 +65,30 @@
     <h3>Memory Editor (MEMORY.md / USER.md)</h3>
     <p class="muted">MEMORY.md</p>
     <textarea id="memText" rows="8"></textarea>
-    <div style="margin-top:8px;"><button class="btn" onclick="saveMemory('memory')">Save MEMORY.md</button></div>
+    <div class="row"><button class="btn" onclick="saveMemory('memory')">Save MEMORY.md</button></div>
     <p class="muted" style="margin-top:16px;">USER.md</p>
     <textarea id="userText" rows="6"></textarea>
-    <div style="margin-top:8px;"><button class="btn" onclick="saveMemory('user')">Save USER.md</button></div>
+    <div class="row"><button class="btn" onclick="saveMemory('user')">Save USER.md</button></div>
   </section>
   <section id="tab-skills" class="card hidden">
     <h3>Skills Editor</h3>
+    <div class="row">
+      <input id="skillName" placeholder="Skill name (e.g. rust-audit)" style="max-width:280px;" />
+      <button class="btn" onclick="saveSkill()">Save SKILL.md</button>
+    </div>
+    <textarea id="skillContent" rows="8" style="margin-top:8px;" placeholder="---&#10;name: rust-audit&#10;description: Audit Rust code&#10;---&#10;# Instructions"></textarea>
+    <h4 style="margin-top:14px;">Installed Skills</h4>
     <pre id="skillsList">Loading...</pre>
   </section>
   <section id="tab-cron" class="card hidden">
     <h3>Cron Jobs &amp; Interactive Approvals</h3>
+    <div class="row">
+      <input id="cronName" placeholder="Job name" style="max-width:180px;" />
+      <input id="cronSchedule" placeholder="Schedule (e.g. every 1h or 0 9 * * *)" style="max-width:240px;" />
+      <input id="cronPrompt" placeholder="Prompt to run" style="flex:1;min-width:220px;" />
+      <button class="btn" onclick="createCron()">Create Job</button>
+    </div>
+    <div id="cronItems" style="margin-top:12px;"></div>
     <pre id="cronList">Loading...</pre>
     <h4>Pending Approvals</h4>
     <div id="approvalsList" class="muted">None</div>
@@ -81,8 +101,31 @@
     const tok = document.getElementById('apiToken').value.trim();
     return tok ? { 'Authorization': 'Bearer ' + tok, 'Content-Type': 'application/json' } : { 'Content-Type': 'application/json' };
   }
+  function showBanner(msg, isError) {
+    const el = document.getElementById('statusBanner');
+    el.textContent = msg;
+    el.className = 'banner ' + (isError ? 'banner-error' : 'banner-ok');
+  }
+  function clearBanner() {
+    const el = document.getElementById('statusBanner');
+    el.className = 'banner hidden';
+    el.textContent = '';
+  }
+  async function apiFetch(url, opts) {
+    const r = await fetch(url, opts || { headers: authHeaders() });
+    const text = await r.text();
+    let data = {};
+    try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { raw: text }; }
+    if (!r.ok) {
+      const msg = data.error || data.message || ('HTTP ' + r.status + ': ' + text);
+      showBanner(msg, true);
+      throw new Error(msg);
+    }
+    return data;
+  }
   function showTab(name, btn) {
     activeTab = name;
+    clearBanner();
     document.querySelectorAll('main section').forEach(s => s.classList.add('hidden'));
     document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
     document.getElementById('tab-' + name).classList.remove('hidden');
@@ -93,33 +136,153 @@
     if (name === 'cron') { loadCron(); loadApprovals(); }
   }
   async function loadBudget() {
-    const r = await fetch('/api/dashboard/budget', { headers: authHeaders() });
-    const d = await r.json();
-    document.getElementById('budgetDetails').textContent = JSON.stringify(d, null, 2);
+    try {
+      const d = await apiFetch('/api/dashboard/budget', { headers: authHeaders() });
+      const snap = d.snapshot || {};
+      const cards = [
+        ['Daily Spend', '$' + Number(snap.daily_spend_usd || 0).toFixed(4)],
+        ['Monthly Spend', '$' + Number(snap.monthly_spend_usd || 0).toFixed(4)],
+        ['Total Calls', String(snap.total_calls || 0)],
+        ['Models Tracked', String(Object.keys(d.by_model || {}).length)]
+      ];
+      document.getElementById('budgetCards').innerHTML = cards
+        .map(([k, v]) => '<div class="metric-card"><div class="muted">' + k + '</div><div class="metric">' + v + '</div></div>')
+        .join('');
+      document.getElementById('budgetDetails').textContent = JSON.stringify(d, null, 2);
+    } catch (_) {}
   }
   async function loadMemory() {
-    const r = await fetch('/api/dashboard/memory', { headers: authHeaders() });
-    const d = await r.json();
-    document.getElementById('memText').value = (d.memory_entries || []).join('\n§\n');
-    document.getElementById('userText').value = (d.user_entries || []).join('\n§\n');
+    try {
+      const d = await apiFetch('/api/dashboard/memory', { headers: authHeaders() });
+      document.getElementById('memText').value = (d.memory_entries || []).join('\n§\n');
+      document.getElementById('userText').value = (d.user_entries || []).join('\n§\n');
+    } catch (_) {}
   }
   async function saveMemory(target) {
     const content = document.getElementById(target === 'memory' ? 'memText' : 'userText').value;
-    await fetch('/api/dashboard/memory', { method: 'PUT', headers: authHeaders(), body: JSON.stringify({ target, content }) });
-    await loadMemory();
+    try {
+      await apiFetch('/api/dashboard/memory', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({ target, content })
+      });
+      showBanner('Saved ' + target.toUpperCase() + '.md successfully.', false);
+      await loadMemory();
+    } catch (_) {
+      // Preserve user textarea content on 400/401/500 error!
+    }
   }
   async function loadSkills() {
-    const r = await fetch('/api/dashboard/skills', { headers: authHeaders() });
-    document.getElementById('skillsList').textContent = JSON.stringify(await r.json(), null, 2);
+    try {
+      const d = await apiFetch('/api/dashboard/skills', { headers: authHeaders() });
+      document.getElementById('skillsList').textContent = JSON.stringify(d, null, 2);
+    } catch (_) {}
+  }
+  async function saveSkill() {
+    const name = document.getElementById('skillName').value.trim();
+    const content = document.getElementById('skillContent').value;
+    if (!name) { showBanner('Skill name is required.', true); return; }
+    try {
+      await apiFetch('/api/dashboard/skills', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({ name, content })
+      });
+      showBanner('Saved skill "' + name + '".', false);
+      await loadSkills();
+    } catch (_) {}
   }
   async function loadCron() {
-    const r = await fetch('/api/dashboard/cron', { headers: authHeaders() });
-    document.getElementById('cronList').textContent = JSON.stringify(await r.json(), null, 2);
+    try {
+      const d = await apiFetch('/api/dashboard/cron', { headers: authHeaders() });
+      const jobs = d.jobs || [];
+      const container = document.getElementById('cronItems');
+      container.innerHTML = '';
+      jobs.forEach((job) => {
+        const row = document.createElement('div');
+        row.className = 'item-row';
+        const info = document.createElement('div');
+        info.textContent = (job.id || '') + ' — ' + (job.name || '') + ' (' + (job.schedule || '') + ')';
+        const del = document.createElement('button');
+        del.className = 'btn-danger';
+        del.textContent = 'Delete';
+        del.onclick = () => deleteCron(job.id);
+        row.appendChild(info);
+        row.appendChild(del);
+        container.appendChild(row);
+      });
+      document.getElementById('cronList').textContent = JSON.stringify(d, null, 2);
+    } catch (_) {}
+  }
+  async function createCron() {
+    const name = document.getElementById('cronName').value.trim();
+    const schedule = document.getElementById('cronSchedule').value.trim();
+    const prompt = document.getElementById('cronPrompt').value.trim();
+    if (!schedule || !prompt) { showBanner('Schedule and prompt are required.', true); return; }
+    try {
+      await apiFetch('/api/dashboard/cron', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ name: name || 'dashboard-job', schedule, prompt })
+      });
+      showBanner('Cron job created.', false);
+      await loadCron();
+    } catch (_) {}
+  }
+  async function deleteCron(id) {
+    try {
+      await apiFetch('/api/dashboard/cron?id=' + encodeURIComponent(id), {
+        method: 'DELETE',
+        headers: authHeaders()
+      });
+      showBanner('Deleted cron job ' + id, false);
+      await loadCron();
+    } catch (_) {}
   }
   async function loadApprovals() {
-    const r = await fetch('/api/dashboard/approvals', { headers: authHeaders() });
-    const d = await r.json();
-    document.getElementById('approvalsList').textContent = JSON.stringify(d.pending || [], null, 2);
+    try {
+      const d = await apiFetch('/api/dashboard/approvals', { headers: authHeaders() });
+      const list = d.pending || [];
+      const container = document.getElementById('approvalsList');
+      container.innerHTML = '';
+      if (list.length === 0) {
+        container.textContent = 'None';
+        return;
+      }
+      list.forEach((item) => {
+        const row = document.createElement('div');
+        row.className = 'item-row';
+        const info = document.createElement('div');
+        info.textContent = '[' + item.request_id + '] ' + item.command + ' (' + item.reason + ')';
+        const actions = document.createElement('div');
+        actions.style.display = 'flex';
+        actions.style.gap = '8px';
+        const allowBtn = document.createElement('button');
+        allowBtn.className = 'btn';
+        allowBtn.textContent = 'Approve';
+        allowBtn.onclick = () => resolveApproval(item.request_id, 'allow');
+        const denyBtn = document.createElement('button');
+        denyBtn.className = 'btn-danger';
+        denyBtn.textContent = 'Deny';
+        denyBtn.onclick = () => resolveApproval(item.request_id, 'deny');
+        actions.appendChild(allowBtn);
+        actions.appendChild(denyBtn);
+        row.appendChild(info);
+        row.appendChild(actions);
+        container.appendChild(row);
+      });
+    } catch (_) {}
+  }
+  async function resolveApproval(request_id, decision) {
+    try {
+      await apiFetch('/api/dashboard/approvals', {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ request_id, decision })
+      });
+      showBanner('Approval ' + request_id + ' -> ' + decision, false);
+      await loadApprovals();
+    } catch (_) {}
   }
   function setConnStatus(text, color) {
     const el = document.getElementById('connStatus');
@@ -138,7 +301,7 @@
     const url = tok ? '/api/dashboard/events?token=' + encodeURIComponent(tok) : '/api/dashboard/events';
     es = new EventSource(url);
     es.onopen = () => setConnStatus('SSE connected', 'var(--accent)');
-    es.onerror = () => setConnStatus(tok ? 'auth/connection error' : 'token required', 'var(--danger)');
+    es.onerror = () => setConnStatus(tok ? 'auth/connection error' : 'disconnected (enter token if API_SERVER_KEY is set)', 'var(--danger)');
     es.onmessage = (e) => {
       const log = document.getElementById('eventsLog');
       if (log.textContent.trim() === 'Waiting for telemetry events...') log.textContent = '';

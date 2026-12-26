@@ -54,10 +54,32 @@ pub struct StoredAuthProvider {
 
 impl AuthStore {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+        match Self::load_strict(path) {
+            Ok(store) => store,
+            Err(e) => {
+                hermes_types::redaction::log_stderr("WARN", "auth", &e);
+                Self::default()
+            }
+        }
+    }
+
+    /// Strict loader for write paths: returns `Err` if `auth.json` exists but is corrupt,
+    /// preventing accidental wipe of existing provider credentials on `auth add`.
+    pub fn load_strict(path: &Path) -> Result<Self, String> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+        if raw.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        serde_json::from_str::<Self>(&raw).map_err(|e| {
+            format!(
+                "corrupt auth store at {} (refusing to overwrite): {e}",
+                path.display()
+            )
+        })
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {

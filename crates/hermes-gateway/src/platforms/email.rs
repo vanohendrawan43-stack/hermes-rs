@@ -96,14 +96,65 @@ impl EmailTransport for TcpEmailTransport {
         let mut line = String::new();
         let _ = reader.read_line(&mut line).await;
         let cmd = format!(
-            "A1 LOGIN \"{}\" \"{}\"\r\nA2 SELECT INBOX\r\nA3 LOGOUT\r\n",
+            "A1 LOGIN \"{}\" \"{}\"\r\nA2 SELECT INBOX\r\nA3 SEARCH UNSEEN\r\n",
             self.config.address, self.config.password
         );
         w.write_all(cmd.as_bytes())
             .await
             .map_err(|e| format!("IMAP write failed: {e}"))?;
         let _ = w.flush().await;
-        Ok(Vec::new())
+
+        let mut unseen_ids: Vec<String> = Vec::new();
+        for _ in 0..64 {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| format!("IMAP read failed: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("* SEARCH") {
+                for tok in rest.split_whitespace() {
+                    if tok.chars().all(|c| c.is_ascii_digit()) {
+                        unseen_ids.push(tok.to_string());
+                    }
+                }
+            }
+            if trimmed.starts_with("A3 ") {
+                break;
+            }
+        }
+
+        let mut messages = Vec::new();
+        for (idx, id) in unseen_ids.iter().take(16).enumerate() {
+            let tag = format!("F{idx}");
+            let fetch_cmd = format!("{tag} FETCH {id} (RFC822)\r\n");
+            w.write_all(fetch_cmd.as_bytes())
+                .await
+                .map_err(|e| format!("IMAP FETCH write failed: {e}"))?;
+            let _ = w.flush().await;
+
+            let mut raw_msg = String::new();
+            for _ in 0..1024 {
+                line.clear();
+                let n = reader.read_line(&mut line).await.unwrap_or(0);
+                if n == 0 || line.trim().starts_with(&format!("{tag} ")) {
+                    break;
+                }
+                if !line.starts_with("* ") && line.trim() != ")" {
+                    raw_msg.push_str(&line);
+                }
+            }
+            if !raw_msg.trim().is_empty() {
+                messages.push(raw_msg);
+            }
+        }
+
+        let _ = w.write_all(b"A9 LOGOUT\r\n").await;
+        let _ = w.flush().await;
+        Ok(messages)
     }
 
     async fn send_email(&self, mail: &OutboundEmail) -> Result<String, String> {
@@ -250,6 +301,14 @@ impl PlatformAdapter for EmailAdapter {
 
     fn max_message_length(&self) -> usize {
         65_536
+    }
+
+    fn is_polling_adapter(&self) -> bool {
+        true
+    }
+
+    async fn poll_inbound(&self, _timeout_secs: u64) -> Result<Vec<MessageEvent>, String> {
+        self.poll_inbox().await
     }
 
     async fn connect(&self) -> Result<(), String> {

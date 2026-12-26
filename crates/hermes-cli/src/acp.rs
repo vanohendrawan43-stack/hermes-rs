@@ -8,26 +8,14 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, BufRead, Write};
-use std::path::PathBuf;
 use std::sync::Arc;
 
-use hermes_core::agent::{AIAgent, AgentConfig};
+use hermes_core::agent::AIAgent;
 use hermes_core::interrupt::InterruptController;
-use hermes_memory::files::MemoryStore;
-use hermes_memory::sqlite::SessionDb;
-use hermes_sandbox::local::LocalBackend;
-use hermes_tools::builtin::todo::TodoStore;
-use hermes_tools::builtin::{CoreToolDeps, register_core_tools};
-use hermes_tools::registry::ToolRegistry;
-use hermes_types::config::{HermesConfig, load_dotenv_file};
 use hermes_types::paths::HermesPaths;
-use hermes_types::traits::ToolDispatcher;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::sync::Mutex as AsyncMutex;
 use uuid::Uuid;
-
-use crate::build_transport;
 
 pub const ACP_PROTOCOL_VERSION: &str = "2025-03-26";
 
@@ -35,83 +23,15 @@ pub const ACP_PROTOCOL_VERSION: &str = "2025-03-26";
 pub type AgentFactory =
     Arc<dyn Fn(&str, Option<&str>) -> Result<AIAgent, String> + Send + Sync + 'static>;
 
-/// Default production `AgentFactory` loading `HermesPaths`, `HermesConfig`, `SessionDb`,
-/// `MemoryStore`, `ToolRegistry`, and `build_transport`.
+/// Default production `AgentFactory` delegating to the unified `build_production_agent_sync`
+/// builder (all 60 tools, WASM plugins, FileCronStore, HermesApprovalGate, LocalSubagentRunner,
+/// MemoryStore, Skills, SessionDb, BudgetGuard, ModelRouter, AuxiliaryClient, SemanticMemoryIndex,
+/// and `with_replay_recording(true)`).
 pub fn default_agent_factory() -> AgentFactory {
     Arc::new(|session_id: &str, model_override: Option<&str>| {
         let paths = HermesPaths::resolve(None).map_err(|e| e.to_string())?;
-        let cfg = HermesConfig::load(&paths).map_err(|e| e.to_string())?;
-        let dotenv = load_dotenv_file(&paths.env_path()).unwrap_or_default();
-        let transport = build_transport(&cfg, None, None, &dotenv)?;
-        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-        let model = model_override
-            .map(str::to_string)
-            .unwrap_or_else(|| cfg.model.default.clone());
-
-        let db = Arc::new(
-            SessionDb::open(paths.state_db_path(), &cfg.database).map_err(|e| e.to_string())?,
-        );
-        let _ = db.create_session(
-            session_id,
-            "acp",
-            Some("acp"),
-            None,
-            None,
-            Some(model.as_str()),
-            None,
-            None,
-        );
-        let mut mem = MemoryStore::new(
-            paths.memories_dir(),
-            cfg.memory.memory_char_limit,
-            cfg.memory.user_char_limit,
-        );
-        let _ = mem.load_from_disk();
-        let shared_mem = Arc::new(Mutex::new(mem.clone()));
-
-        let backend = Arc::new(LocalBackend::new(&cwd));
-        let registry = Arc::new(ToolRegistry::new());
-        let _ = register_core_tools(
-            &registry,
-            CoreToolDeps {
-                backend,
-                memory: shared_mem,
-                session_db: Arc::clone(&db),
-                skill_roots: Vec::new(),
-                skills_create_dir: paths.skills_dir(),
-                guard_agent_created_skills: cfg.skills.guard_agent_created,
-                approval_gate: None,
-                subagent_runner: None,
-                auxiliary_llm: None,
-                clarify_handler: None,
-                todo_store: Arc::new(TodoStore::new()),
-                web_search_base_url: None,
-            },
-        );
-
-        let agent_cfg = AgentConfig {
-            model,
-            platform: "acp".to_string(),
-            cwd,
-            enabled_toolsets: vec!["hermes-acp".to_string()],
-            context_length: cfg.model.context_length.unwrap_or(200_000) as usize,
-            max_tokens: Some(8192),
-            temperature: None,
-            reasoning_effort: None,
-            streaming: cfg.model.streaming,
-            max_iterations: None,
-            run_budget_seconds: None,
-            is_subagent: false,
-            compression: cfg.compression.clone(),
-            memory_nudge_interval: cfg.memory.nudge_interval,
-            skill_nudge_interval: cfg.skills.creation_nudge_interval,
-        };
-
-        Ok(AIAgent::new(agent_cfg, transport, None)
-            .with_session_id(session_id)
-            .with_tool_dispatcher(registry as Arc<dyn ToolDispatcher>)
-            .with_session_db(db)
-            .with_memory_store(mem))
+        let factory = crate::agent_factory::production_agent_factory(paths, "acp", None, None);
+        factory(session_id, model_override)
     })
 }
 

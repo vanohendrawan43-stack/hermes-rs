@@ -24,6 +24,9 @@ workspace = true
 [dependencies]
 hermes-types.workspace = true
 hermes-providers.workspace = true
+hermes-memory.workspace = true
+hermes-sandbox.workspace = true
+hermes-tools.workspace = true
 hermes-core.workspace = true
 
 chrono.workspace = true

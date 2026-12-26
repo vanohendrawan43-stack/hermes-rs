@@ -213,6 +213,14 @@ impl PlatformAdapter for IrcAdapter {
         IRC_MAX_LINE_BYTES
     }
 
+    fn is_polling_adapter(&self) -> bool {
+        true
+    }
+
+    async fn poll_inbound(&self, _timeout_secs: u64) -> Result<Vec<MessageEvent>, String> {
+        self.receive_privmsgs(1).await
+    }
+
     async fn connect(&self) -> Result<(), String> {
         let addr = format!("{}:{}", self.server, self.port);
         let stream = TcpStream::connect(&addr)

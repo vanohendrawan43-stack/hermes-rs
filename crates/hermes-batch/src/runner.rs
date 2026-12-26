@@ -315,20 +315,23 @@ fn write_jsonl_fsync(path: &Path, lines: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Default production `BatchAgentFactory` wired to `ChatCompletionsTransport`.
+/// Default production `BatchAgentFactory` wired to `ChatCompletionsTransport` + full
+/// `ToolRegistry` (`register_all_builtin_tools`) + `AuxiliaryClient` so sampled toolsets
+/// from the 17 `toolset_distributions` are genuinely available to `AIAgent`.
 pub fn default_batch_agent_factory() -> BatchAgentFactory {
     Arc::new(
         |session_id: &str, toolsets: &[String], cfg: &BatchRunnerConfig| {
             let base_url = cfg
                 .base_url
                 .clone()
+                .or_else(|| std::env::var("OPENAI_BASE_URL").ok())
                 .or_else(|| std::env::var("OPENROUTER_BASE_URL").ok())
                 .unwrap_or_else(|| "https://openrouter.ai/api/v1".to_string());
             let api_key = cfg
                 .api_key
                 .clone()
-                .or_else(|| std::env::var("OPENROUTER_API_KEY").ok())
                 .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+                .or_else(|| std::env::var("OPENROUTER_API_KEY").ok())
                 .unwrap_or_default();
             let transport: Arc<dyn ProviderTransport> = Arc::new(
                 ChatCompletionsTransport::new(ChatCompletionsConfig::new(
@@ -341,9 +344,75 @@ pub fn default_batch_agent_factory() -> BatchAgentFactory {
                 ))
                 .map_err(|e| e.to_string())?,
             );
+            let auxiliary: Arc<dyn hermes_types::traits::AuxiliaryLlm> =
+                Arc::new(hermes_providers::auxiliary::AuxiliaryClient::new(
+                    Arc::clone(&transport),
+                    cfg.model.clone(),
+                ));
+
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let batch_home = cfg.output_root.join(".hermes_batch_state");
+            let paths = hermes_types::paths::HermesPaths::from_home(batch_home);
+            let db = Arc::new(
+                hermes_memory::sqlite::SessionDb::open(
+                    paths.state_db_path(),
+                    &hermes_types::config::DatabaseConfig::default(),
+                )
+                .map_err(|e| format!("batch state.db open failed: {e}"))?,
+            );
+            let mem = Arc::new(parking_lot::Mutex::new(
+                hermes_memory::files::MemoryStore::with_defaults(paths.memories_dir()),
+            ));
+            let backend: Arc<dyn hermes_sandbox::TerminalBackend> =
+                Arc::new(hermes_sandbox::local::LocalBackend::new(&cwd));
+            let registry = Arc::new(hermes_tools::registry::ToolRegistry::new());
+            let _ = hermes_tools::builtin::register_all_builtin_tools(
+                &registry,
+                hermes_tools::builtin::CoreToolDeps {
+                    backend: Arc::clone(&backend),
+                    memory: mem,
+                    session_db: Arc::clone(&db),
+                    skill_roots: Vec::new(),
+                    skills_create_dir: paths.skills_dir(),
+                    guard_agent_created_skills: false,
+                    approval_gate: None,
+                    subagent_runner: None,
+                    auxiliary_llm: Some(Arc::clone(&auxiliary)),
+                    clarify_handler: None,
+                    todo_store: Arc::new(hermes_tools::builtin::todo::TodoStore::new()),
+                    web_search_base_url: None,
+                },
+                hermes_tools::builtin::ExtendedToolDeps {
+                    backend,
+                    auxiliary_llm: Some(Arc::clone(&auxiliary)),
+                    cron_store: None,
+                    media_output_dir: paths.home().join("cache").join("media"),
+                    image_api_base_url: None,
+                    image_api_key: None,
+                    video_api_base_url: None,
+                    video_api_key: None,
+                    tts_api_base_url: None,
+                    tts_api_key: None,
+                    browser_cdp_ws_url: None,
+                    browser_vault_path: paths.home().join("browser_vault.json"),
+                    browser_vault_passphrase: format!("batch-{}", session_id),
+                    cua_driver_url: None,
+                    cua_api_token: None,
+                    connectors_store: Arc::new(
+                        hermes_tools::builtin::connectors::ConnectorsStore::new(),
+                    ),
+                    discord_api_base_url: None,
+                    discord_bot_token: None,
+                    kanban_db_path: paths.home().join("kanban.json"),
+                    desktop_bridge: None,
+                },
+            )
+            .map_err(|e| format!("batch tool registration failed: {e}"))?;
+
             let agent_cfg = AgentConfig {
                 model: cfg.model.clone(),
                 platform: "batch".to_string(),
+                cwd,
                 enabled_toolsets: toolsets.to_vec(),
                 reasoning_effort: if cfg.reasoning_disabled {
                     None
@@ -353,7 +422,10 @@ pub fn default_batch_agent_factory() -> BatchAgentFactory {
                 max_iterations: Some(cfg.max_turns),
                 ..Default::default()
             };
-            Ok(AIAgent::new(agent_cfg, transport, None).with_session_id(session_id))
+            Ok(AIAgent::new(agent_cfg, transport, Some(auxiliary))
+                .with_tool_dispatcher(registry as Arc<dyn hermes_types::traits::ToolDispatcher>)
+                .with_session_db(db)
+                .with_session_id(session_id))
         },
     )
 }

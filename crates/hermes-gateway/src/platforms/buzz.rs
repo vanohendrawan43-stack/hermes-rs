@@ -79,6 +79,23 @@ impl PlatformAdapter for BuzzAdapter {
         4096
     }
 
+    fn handle_webhook(
+        &self,
+        _method: &str,
+        _query: &str,
+        _headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> Result<crate::adapter::WebhookDispatchResult, String> {
+        let val: Value = serde_json::from_slice(body).map_err(|e| format!("Buzz JSON: {e}"))?;
+        let events = Self::parse_event(&val).into_iter().collect();
+        Ok(crate::adapter::WebhookDispatchResult {
+            http_status: 200,
+            content_type: "application/json".to_string(),
+            response_body: r#"{"ok":true}"#.to_string(),
+            events,
+        })
+    }
+
     async fn connect(&self) -> Result<(), String> {
         Ok(())
     }

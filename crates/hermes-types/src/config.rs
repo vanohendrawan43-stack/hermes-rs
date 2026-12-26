@@ -267,6 +267,23 @@ fn default_true() -> bool {
     true
 }
 
+impl ModelConfig {
+    /// Return an explicitly configured `base_url` only when it is non-empty AND is not the
+    /// default OpenRouter URL left behind when the user switched `model.provider` to another provider.
+    pub fn explicit_base_url(&self) -> Option<&str> {
+        let trimmed = self.base_url.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let prov = self.provider.trim().to_ascii_lowercase();
+        let is_default_openrouter = trimmed.eq_ignore_ascii_case(OPENROUTER_BASE_URL);
+        if is_default_openrouter && !prov.is_empty() && prov != "auto" && prov != "openrouter" {
+            return None;
+        }
+        Some(trimmed)
+    }
+}
+
 impl Default for ModelConfig {
     fn default() -> Self {
         Self {

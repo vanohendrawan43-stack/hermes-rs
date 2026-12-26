@@ -142,6 +142,14 @@ impl PlatformAdapter for MatrixAdapter {
         16_384
     }
 
+    fn is_polling_adapter(&self) -> bool {
+        true
+    }
+
+    async fn poll_inbound(&self, timeout_secs: u64) -> Result<Vec<MessageEvent>, String> {
+        self.sync_once(timeout_secs.saturating_mul(1000)).await
+    }
+
     async fn connect(&self) -> Result<(), String> {
         Ok(())
     }

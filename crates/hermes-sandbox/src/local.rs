@@ -27,6 +27,8 @@ pub struct LocalBackend {
     cwd: Mutex<String>,
     env_snapshot: Mutex<BTreeMap<String, String>>,
     processes: LongLivedProcessManager,
+    os_sandbox_enabled: bool,
+    os_limits: hermes_os::SandboxLimits,
 }
 
 impl LocalBackend {
@@ -37,7 +39,16 @@ impl LocalBackend {
             cwd: Mutex::new(cwd_str),
             env_snapshot: Mutex::new(BTreeMap::new()),
             processes: LongLivedProcessManager::new(),
+            os_sandbox_enabled: true,
+            os_limits: hermes_os::SandboxLimits::default(),
         }
+    }
+
+    /// Configure Win32 Job Object / POSIX process-group sandbox limits (`extensions.os`).
+    pub fn with_os_limits(mut self, enabled: bool, limits: hermes_os::SandboxLimits) -> Self {
+        self.os_sandbox_enabled = enabled;
+        self.os_limits = limits;
+        self
     }
 
     /// Seed or update a persistent session environment variable.
@@ -120,10 +131,13 @@ impl TerminalBackend for LocalBackend {
         }
 
         let mut child = cmd.spawn()?;
-        let sandbox_guard = child.id().and_then(|pid| {
-            hermes_os::ProcessSandboxGuard::attach_pid(pid, &hermes_os::SandboxLimits::default())
-                .ok()
-        });
+        let sandbox_guard = if self.os_sandbox_enabled {
+            child.id().and_then(|pid| {
+                hermes_os::ProcessSandboxGuard::attach_pid(pid, &self.os_limits).ok()
+            })
+        } else {
+            None
+        };
         if let Some(ref stdin_text) = request.stdin_data
             && let Some(mut stdin) = child.stdin.take()
         {
