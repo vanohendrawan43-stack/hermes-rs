@@ -747,15 +747,17 @@ pub struct GatewayConfig {
 
 impl HermesConfig {
     /// Load `config.yaml` from the given path, or return `Default` if the file does not exist.
+    /// Automatically strips a leading UTF-8 BOM (`\u{FEFF}`) written by Windows Notepad / PowerShell 5.1.
     pub fn load_from_path(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let raw = fs::read_to_string(path)?;
+        let raw_full = fs::read_to_string(path)?;
+        let raw = raw_full.strip_prefix('\u{FEFF}').unwrap_or(&raw_full);
         if raw.trim().is_empty() {
             return Ok(Self::default());
         }
-        let cfg: Self = serde_yml::from_str(&raw)?;
+        let cfg: Self = serde_yml::from_str(raw)?;
         Ok(cfg)
     }
 
@@ -1088,14 +1090,17 @@ impl Default for RouterConfig {
 }
 
 /// Parse a `.env` file into a sorted key-value map without mutating process env.
+/// Automatically strips a leading UTF-8 BOM (`\u{FEFF}`) written by Windows Notepad / PowerShell 5.1.
 pub fn load_dotenv_file(path: &Path) -> Result<BTreeMap<String, String>> {
     let mut map = BTreeMap::new();
     if !path.exists() {
         return Ok(map);
     }
-    let iter = dotenvy::from_path_iter(path)
+    let raw_full = fs::read_to_string(path)
         .map_err(|e| HermesError::Config(format!("failed to read {}: {e}", path.display())))?;
-    for item in iter {
+    let clean = raw_full.strip_prefix('\u{FEFF}').unwrap_or(&raw_full);
+    let cursor = std::io::Cursor::new(clean.as_bytes());
+    for item in dotenvy::from_read_iter(cursor) {
         let (k, v) = item.map_err(|e| {
             HermesError::Config(format!("invalid .env entry in {}: {e}", path.display()))
         })?;

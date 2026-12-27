@@ -31,6 +31,54 @@ pub fn parse_hex_color(hex: Option<&str>, fallback: Color) -> Color {
     Color::Rgb(r, g, b)
 }
 
+/// Sanitize a single display line for terminal rendering: strip `\r`, replace `\t` with 4 spaces,
+/// and drop non-printable C0/C1 control characters so right-hand borders `|` never shift (Wave 4 Bug #3).
+pub fn sanitize_display_line(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' => {}
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn push_multiline_block<'a>(
+    lines: &mut Vec<Line<'a>>,
+    prefix: String,
+    prefix_style: Style,
+    text: &str,
+    text_style: Style,
+) {
+    let indent = " ".repeat(prefix.chars().count().min(16));
+    let mut parts = text.split('\n');
+    let first = sanitize_display_line(parts.next().unwrap_or(""));
+    lines.push(Line::from(vec![
+        Span::styled(prefix, prefix_style),
+        Span::styled(first, text_style),
+    ]));
+    for cont in parts {
+        lines.push(Line::from(vec![
+            Span::raw(indent.clone()),
+            Span::styled(sanitize_display_line(cont), text_style),
+        ]));
+    }
+}
+
+fn estimate_wrapped_lines(lines: &[Line<'_>], inner_width: usize) -> usize {
+    let w = inner_width.max(1);
+    lines
+        .iter()
+        .map(|l| {
+            let chars: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
+            chars.max(1).div_ceil(w)
+        })
+        .sum()
+}
+
 /// Render the full Hermes TUI frame (works identically on `CrosstermBackend` and `TestBackend`).
 pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
     let accent = parse_hex_color(
@@ -113,47 +161,66 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
         idx += 1;
     }
 
-    // 2. Transcript + streaming + `<think>` preview (respects `/timestamps`).
+    // 2. Transcript + streaming + `<think>` preview (respects `/timestamps` & multiline splits).
     let mut lines: Vec<Line<'_>> = Vec::new();
     let ts_prefix = if app.slash_state.timestamps {
         format!("[{}] ", chrono::Local::now().format("%H:%M"))
     } else {
         String::new()
     };
+    let think_style = Style::default()
+        .fg(Color::DarkGray)
+        .add_modifier(Modifier::ITALIC);
+    let role_style = Style::default().fg(accent).add_modifier(Modifier::BOLD);
+    let plain_style = Style::default();
+
     for entry in &app.transcript {
         if let Some(ref think) = entry.thinking {
-            lines.push(Line::from(Span::styled(
-                format!("{ts_prefix}[think] {think}"),
-                Style::default()
-                    .fg(Color::DarkGray)
-                    .add_modifier(Modifier::ITALIC),
-            )));
+            push_multiline_block(
+                &mut lines,
+                format!("{ts_prefix}[think] "),
+                think_style,
+                think,
+                think_style,
+            );
         }
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{ts_prefix}[{}] ", entry.role),
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(entry.text.clone()),
-        ]));
+        push_multiline_block(
+            &mut lines,
+            format!("{ts_prefix}[{}] ", entry.role),
+            role_style,
+            &entry.text,
+            plain_style,
+        );
     }
     if !app.streaming_thinking.is_empty() {
-        lines.push(Line::from(Span::styled(
-            format!("[think...] {}", app.streaming_thinking),
-            Style::default()
-                .fg(Color::DarkGray)
-                .add_modifier(Modifier::ITALIC),
-        )));
+        push_multiline_block(
+            &mut lines,
+            "[think...] ".to_string(),
+            think_style,
+            &app.streaming_thinking,
+            think_style,
+        );
     }
     if !app.streaming_visible.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(
-                "[assistant...] ",
-                Style::default().fg(accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::raw(app.streaming_visible.clone()),
-        ]));
+        push_multiline_block(
+            &mut lines,
+            "[assistant...] ".to_string(),
+            role_style,
+            &app.streaming_visible,
+            plain_style,
+        );
     }
+
+    let viewport_rect = chunks[idx];
+    let inner_w = viewport_rect.width.saturating_sub(2) as usize;
+    let inner_h = viewport_rect.height.saturating_sub(2) as usize;
+    let total_visual = estimate_wrapped_lines(&lines, inner_w);
+    let max_scroll = total_visual.saturating_sub(inner_h) as u16;
+    let effective_scroll = if app.auto_follow || app.scroll_offset == 0 {
+        max_scroll
+    } else {
+        max_scroll.saturating_sub(app.scroll_offset)
+    };
 
     let viewport = Paragraph::new(lines)
         .block(
@@ -163,9 +230,8 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
                 .border_style(Style::default().fg(border_col)),
         )
         .wrap(Wrap { trim: false })
-        .scroll((app.scroll_offset, 0));
-    frame.render_widget(viewport, chunks[idx]);
-    let viewport_rect = chunks[idx];
+        .scroll((effective_scroll, 0));
+    frame.render_widget(viewport, viewport_rect);
     idx += 1;
 
     // 3. Tool activity lane (when active).
@@ -207,19 +273,38 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
         idx += 1;
     }
 
-    // 5. Multiline composer.
-    let composer_widget = Paragraph::new(format!(
-        "{} {}",
-        app.skin.prompt_symbol, app.composer.buffer
-    ))
-    .block(
-        Block::default()
-            .title(" Composer (Enter=send, Shift+Enter=newline, Tab=complete) ")
-            .borders(Borders::ALL)
-            .border_style(Style::default().fg(accent)),
-    )
-    .wrap(Wrap { trim: false });
-    frame.render_widget(composer_widget, chunks[idx]);
+    // 5. Multiline composer with accurate terminal cursor placement (Wave 4 Bug #4).
+    let composer_rect = chunks[idx];
+    let prompt_prefix = format!("{} ", app.skin.prompt_symbol);
+    let prefix_chars = prompt_prefix.chars().count() as u16;
+    let mut composer_render_lines: Vec<Line<'_>> = Vec::new();
+    let mut buf_parts = app.composer.buffer.split('\n');
+    let first_buf = sanitize_display_line(buf_parts.next().unwrap_or(""));
+    composer_render_lines.push(Line::from(format!("{prompt_prefix}{first_buf}")));
+    let cont_pad = " ".repeat(prefix_chars as usize);
+    for cont in buf_parts {
+        composer_render_lines.push(Line::from(format!(
+            "{cont_pad}{}",
+            sanitize_display_line(cont)
+        )));
+    }
+    let composer_widget = Paragraph::new(composer_render_lines)
+        .block(
+            Block::default()
+                .title(" Composer (Enter=send, Shift+Enter=newline, Tab=complete) ")
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(accent)),
+        )
+        .wrap(Wrap { trim: false });
+    frame.render_widget(composer_widget, composer_rect);
+    if app.modal.is_none() {
+        let (cur_row, cur_col) = app.composer.cursor_line_col();
+        let max_x = composer_rect.x + composer_rect.width.saturating_sub(2);
+        let max_y = composer_rect.y + composer_rect.height.saturating_sub(2);
+        let cx = (composer_rect.x + 1 + prefix_chars + cur_col).min(max_x);
+        let cy = (composer_rect.y + 1 + cur_row).min(max_y);
+        frame.set_cursor_position((cx, cy));
+    }
     idx += 1;
 
     // 6. Footer notice.

@@ -157,12 +157,13 @@ function Initialize-StarterConfig {
                 }
             }
         }
+        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         $envContent = @(
             "# Hermes-RS environment secrets (created by install.ps1)"
             "# Existing .env files are never overwritten on upgrade."
             $providerKeyLine
         ) -join "`r`n"
-        Set-Content -LiteralPath $envPath -Value $envContent -Encoding UTF8
+        [System.IO.File]::WriteAllText($envPath, $envContent + "`r`n", $utf8NoBom)
         Write-Ok "Created starter .env at $envPath"
 
         if (-not (Test-Path -LiteralPath $cfgPath)) {
@@ -171,14 +172,15 @@ function Initialize-StarterConfig {
                 "model:"
                 "  provider: $selectedProvider"
             ) -join "`r`n"
-            Set-Content -LiteralPath $cfgPath -Value $cfgContent -Encoding UTF8
+            [System.IO.File]::WriteAllText($cfgPath, $cfgContent + "`r`n", $utf8NoBom)
             Write-Ok "Created starter config.yaml at $cfgPath"
         }
     } else {
         Write-Info "Preserving existing .env at $envPath"
         if (-not (Test-Path -LiteralPath $cfgPath)) {
+            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
             $cfgContent = "_config_version: 61`r`n"
-            Set-Content -LiteralPath $cfgPath -Value $cfgContent -Encoding UTF8
+            [System.IO.File]::WriteAllText($cfgPath, $cfgContent, $utf8NoBom)
             Write-Ok "Created starter config.yaml at $cfgPath"
         } else {
             Write-Info "Preserving existing config.yaml at $cfgPath"

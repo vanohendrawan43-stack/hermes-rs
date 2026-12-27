@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -83,27 +83,122 @@ pub enum ActiveModal {
     },
 }
 
-/// Multiline composer buffer with history and slash autocomplete.
+/// Multiline composer buffer with UTF-8-safe cursor, history, and slash autocomplete.
 #[derive(Debug, Clone, Default)]
 pub struct ComposerState {
     pub buffer: String,
+    /// Byte offset into `buffer`, always maintained on a valid UTF-8 char boundary.
+    pub cursor: usize,
     pub history: Vec<String>,
     pub history_index: Option<usize>,
 }
 
 impl ComposerState {
+    fn clamp_cursor(&mut self) {
+        if self.cursor > self.buffer.len() {
+            self.cursor = self.buffer.len();
+        }
+        while self.cursor > 0 && !self.buffer.is_char_boundary(self.cursor) {
+            self.cursor -= 1;
+        }
+    }
+
+    pub fn set_buffer(&mut self, text: impl Into<String>) {
+        self.buffer = text.into();
+        self.cursor = self.buffer.len();
+    }
+
     pub fn insert_char(&mut self, c: char) {
-        self.buffer.push(c);
+        self.clamp_cursor();
+        self.buffer.insert(self.cursor, c);
+        self.cursor += c.len_utf8();
         self.history_index = None;
     }
 
     pub fn insert_newline(&mut self) {
-        self.buffer.push('\n');
-        self.history_index = None;
+        self.insert_char('\n');
     }
 
     pub fn backspace(&mut self) {
-        self.buffer.pop();
+        self.clamp_cursor();
+        if self.cursor == 0 {
+            return;
+        }
+        let mut prev = self.cursor - 1;
+        while prev > 0 && !self.buffer.is_char_boundary(prev) {
+            prev -= 1;
+        }
+        self.buffer.drain(prev..self.cursor);
+        self.cursor = prev;
+        self.history_index = None;
+    }
+
+    pub fn delete(&mut self) {
+        self.clamp_cursor();
+        if self.cursor >= self.buffer.len() {
+            return;
+        }
+        let mut next = self.cursor + 1;
+        while next < self.buffer.len() && !self.buffer.is_char_boundary(next) {
+            next += 1;
+        }
+        self.buffer.drain(self.cursor..next);
+        self.history_index = None;
+    }
+
+    pub fn move_left(&mut self) {
+        self.clamp_cursor();
+        if self.cursor == 0 {
+            return;
+        }
+        let mut prev = self.cursor - 1;
+        while prev > 0 && !self.buffer.is_char_boundary(prev) {
+            prev -= 1;
+        }
+        self.cursor = prev;
+    }
+
+    pub fn move_right(&mut self) {
+        self.clamp_cursor();
+        if self.cursor >= self.buffer.len() {
+            return;
+        }
+        let mut next = self.cursor + 1;
+        while next < self.buffer.len() && !self.buffer.is_char_boundary(next) {
+            next += 1;
+        }
+        self.cursor = next;
+    }
+
+    pub fn move_home(&mut self) {
+        self.clamp_cursor();
+        if let Some(pos) = self.buffer[..self.cursor].rfind('\n') {
+            self.cursor = pos + 1;
+        } else {
+            self.cursor = 0;
+        }
+    }
+
+    pub fn move_end(&mut self) {
+        self.clamp_cursor();
+        if let Some(rel) = self.buffer[self.cursor..].find('\n') {
+            self.cursor += rel;
+        } else {
+            self.cursor = self.buffer.len();
+        }
+    }
+
+    /// Return `(line_index, column_in_chars)` of the cursor for terminal cursor placement.
+    pub fn cursor_line_col(&self) -> (u16, u16) {
+        let mut idx = self.cursor.min(self.buffer.len());
+        while idx > 0 && !self.buffer.is_char_boundary(idx) {
+            idx -= 1;
+        }
+        let prefix = &self.buffer[..idx];
+        let row = prefix.matches('\n').count() as u16;
+        let last_line = prefix.rsplit('\n').next().unwrap_or("");
+        let col = last_line.chars().count() as u16;
+        (row, col)
     }
 
     pub fn submit(&mut self) -> Option<String> {
@@ -114,6 +209,7 @@ impl ComposerState {
         self.history.push(trimmed.clone());
         self.history_index = None;
         self.buffer.clear();
+        self.cursor = 0;
         Some(trimmed)
     }
 
@@ -128,6 +224,7 @@ impl ComposerState {
         };
         self.history_index = Some(next);
         self.buffer = self.history[next].clone();
+        self.cursor = self.buffer.len();
     }
 
     pub fn history_next(&mut self) {
@@ -137,10 +234,12 @@ impl ComposerState {
         if idx + 1 >= self.history.len() {
             self.history_index = None;
             self.buffer.clear();
+            self.cursor = 0;
         } else {
             let next = idx + 1;
             self.history_index = Some(next);
             self.buffer = self.history[next].clone();
+            self.cursor = self.buffer.len();
         }
     }
 
@@ -289,7 +388,10 @@ pub struct TuiApp {
     pub pending_resume_reply: Option<oneshot::Sender<Option<String>>>,
     pub turn_in_flight: bool,
     pub status_notice: String,
+    /// Lines scrolled UP from the bottom of the transcript (`0` = pinned to bottom).
     pub scroll_offset: u16,
+    /// Automatically follow the latest streamed transcript lines until user scrolls up.
+    pub auto_follow: bool,
     pub should_quit: bool,
 }
 
@@ -319,6 +421,7 @@ impl TuiApp {
             status_notice: "Ready — Enter to send, Shift+Enter for newline, /help for commands"
                 .to_string(),
             scroll_offset: 0,
+            auto_follow: true,
             should_quit: false,
         }
     }
@@ -523,6 +626,11 @@ impl TuiApp {
 
     /// Process a single terminal key event, updating composer/modals and returning a `TuiAction`.
     pub fn handle_key_event(&mut self, key: KeyEvent) -> TuiAction {
+        // Ignore KeyEventKind::Release on Windows so every keystroke is processed once (Wave 4 Bug #1).
+        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            return TuiAction::None;
+        }
+
         // Ctrl+C always interrupts or quits when idle.
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.status_notice = "Interrupt requested (Ctrl+C)".to_string();
@@ -676,17 +784,39 @@ impl TuiApp {
                     text: submitted.clone(),
                     thinking: None,
                 });
+                self.scroll_offset = 0;
+                self.auto_follow = true;
                 TuiAction::SubmitPrompt(submitted)
             }
             KeyCode::Tab => {
                 let suggestions = self.composer.slash_suggestions();
                 if let Some((name, _)) = suggestions.first() {
-                    self.composer.buffer = format!("/{name} ");
+                    self.composer.set_buffer(format!("/{name} "));
                 }
                 TuiAction::None
             }
             KeyCode::Backspace => {
                 self.composer.backspace();
+                TuiAction::None
+            }
+            KeyCode::Delete => {
+                self.composer.delete();
+                TuiAction::None
+            }
+            KeyCode::Left => {
+                self.composer.move_left();
+                TuiAction::None
+            }
+            KeyCode::Right => {
+                self.composer.move_right();
+                TuiAction::None
+            }
+            KeyCode::Home => {
+                self.composer.move_home();
+                TuiAction::None
+            }
+            KeyCode::End => {
+                self.composer.move_end();
                 TuiAction::None
             }
             KeyCode::Up => {
@@ -698,11 +828,15 @@ impl TuiApp {
                 TuiAction::None
             }
             KeyCode::PageUp => {
+                self.auto_follow = false;
                 self.scroll_offset = self.scroll_offset.saturating_add(5);
                 TuiAction::None
             }
             KeyCode::PageDown => {
                 self.scroll_offset = self.scroll_offset.saturating_sub(5);
+                if self.scroll_offset == 0 {
+                    self.auto_follow = true;
+                }
                 TuiAction::None
             }
             KeyCode::Char(c) => {
@@ -711,6 +845,18 @@ impl TuiApp {
             }
             _ => TuiAction::None,
         }
+    }
+}
+
+/// RAII terminal restore guard ensuring raw mode and alternate screen are ALWAYS restored
+/// on normal exit, early error return, or panic (Wave 4 Bug #4).
+struct TerminalRestoreGuard;
+
+impl Drop for TerminalRestoreGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let mut out = io::stdout();
+        let _ = execute!(out, LeaveAlternateScreen, crossterm::cursor::Show);
     }
 }
 
@@ -729,6 +875,7 @@ pub async fn run_interactive_tui(
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)
         .map_err(|e| format!("failed to enter alternate screen: {e}"))?;
+    let _restore_guard = TerminalRestoreGuard;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal =
         Terminal::new(backend).map_err(|e| format!("failed to init ratatui terminal: {e}"))?;
@@ -789,6 +936,9 @@ pub async fn run_interactive_tui(
             if event::poll(Duration::from_millis(20)).unwrap_or(false)
                 && let Ok(Event::Key(key)) = event::read()
             {
+                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                    continue;
+                }
                 match app.handle_key_event(key) {
                     TuiAction::Quit => break,
                     TuiAction::Interrupt => {

@@ -100,10 +100,29 @@ pub async fn execute_subcommand(
                 .filter(|a| !a.starts_with('-'))
                 .collect();
             match positional.as_slice() {
-                [] | ["show"] | ["get"] => Ok(format!(
-                    "model={} provider={} base_url={}",
-                    cfg.model.default, cfg.model.provider, cfg.model.base_url
-                )),
+                [] | ["show"] | ["get"] => {
+                    let env_map = crate::merged_env_map(paths);
+                    let openai_base = crate::lookup_env_key("OPENAI_BASE_URL", &env_map);
+                    let prov_lower = cfg.model.provider.trim().to_ascii_lowercase();
+                    let custom_base = cfg
+                        .providers
+                        .get(&prov_lower)
+                        .and_then(|cp| cp.base_url.clone())
+                        .filter(|s| !s.trim().is_empty());
+                    let effective_base_url = openai_base
+                        .clone()
+                        .or(custom_base)
+                        .or_else(|| cfg.model.explicit_base_url().map(str::to_string))
+                        .or_else(|| find_provider(&prov_lower).map(|p| p.base_url.to_string()))
+                        .unwrap_or_else(|| cfg.model.base_url.clone());
+                    let api_mode = crate::build_transport(cfg, None, None, &env_map)
+                        .map(|t| t.api_mode().as_str())
+                        .unwrap_or("chat_completions");
+                    Ok(format!(
+                        "model={} provider={} effective_base_url={} api_mode={}",
+                        cfg.model.default, cfg.model.provider, effective_base_url, api_mode
+                    ))
+                }
                 ["list"] => {
                     let names: Vec<&str> = BUNDLED_PROVIDERS.iter().map(|p| p.name).collect();
                     Ok(format!(

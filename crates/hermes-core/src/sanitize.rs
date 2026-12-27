@@ -194,7 +194,8 @@ impl StreamingThinkScrubber {
 }
 
 fn find_first_tag(buf: &str, tags: &[String]) -> Option<(usize, usize)> {
-    let lower = buf.to_lowercase();
+    // Use `to_ascii_lowercase` so byte lengths & UTF-8 char boundaries stay 1:1 identical with `buf`.
+    let lower = buf.to_ascii_lowercase();
     tags.iter()
         .filter_map(|tag| lower.find(tag.as_str()).map(|idx| (idx, tag.len())))
         .min_by_key(|(idx, _)| *idx)
@@ -205,7 +206,7 @@ fn find_earliest_closed_pair(
     open_tags: &[String],
     close_tags: &[String],
 ) -> Option<(usize, usize, usize, usize)> {
-    let lower = buf.to_lowercase();
+    let lower = buf.to_ascii_lowercase();
     let mut best: Option<(usize, usize, usize, usize)> = None;
     for (open, close) in open_tags.iter().zip(close_tags.iter()) {
         if let Some(o_idx) = lower.find(open.as_str()) {
@@ -243,7 +244,7 @@ fn find_open_at_boundary(
 }
 
 fn max_partial_suffix(buf: &str, tags: &[String]) -> usize {
-    let lower = buf.to_lowercase();
+    let lower = buf.to_ascii_lowercase();
     let mut max_held = 0usize;
     for tag in tags {
         let max_k = tag.len().saturating_sub(1).min(lower.len());
