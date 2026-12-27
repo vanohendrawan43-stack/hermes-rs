@@ -731,7 +731,7 @@ pub fn build_production_agent_sync(
             auxiliary_llm: Some(Arc::clone(&auxiliary)),
             clarify_handler: None,
             todo_store: Arc::new(TodoStore::new()),
-            web_search_base_url: None,
+            web_search_base_url: lookup_env_key("SEARXNG_URL", &opts.dotenv),
         },
         ExtendedToolDeps {
             backend: Arc::clone(&backend),
@@ -746,7 +746,7 @@ pub fn build_production_agent_sync(
             video_api_key: None,
             tts_api_base_url: None,
             tts_api_key: None,
-            browser_cdp_ws_url: None,
+            browser_cdp_ws_url: lookup_env_key("HERMES_BROWSER_CDP_URL", &opts.dotenv),
             browser_vault_path: opts.paths.home().join("browser_vault.json"),
             browser_vault_passphrase: vault_pass,
             cua_driver_url: None,
@@ -759,6 +759,19 @@ pub fn build_production_agent_sync(
         },
     )
     .map_err(|e| format!("failed to register built-in tools: {e}"))?;
+
+    // Wire `.env`-sourced SEARXNG_URL & TAVILY_API_KEY into `web_search` (Wave 5 Bug #4).
+    if let Err(e) = hermes_tools::builtin::register_web_search_with_env(
+        &registry,
+        lookup_env_key("SEARXNG_URL", &opts.dotenv),
+        lookup_env_key("TAVILY_API_KEY", &opts.dotenv),
+    ) {
+        log_stderr(
+            "WARN",
+            "web",
+            &format!("failed to wire web_search env keys: {e}"),
+        );
+    }
 
     // Wire SemanticMemoryIndex into `session_search` and `AIAgent` auto-indexing.
     let semantic_index = build_semantic_index(Arc::clone(&db), &opts.cfg, &opts.dotenv);

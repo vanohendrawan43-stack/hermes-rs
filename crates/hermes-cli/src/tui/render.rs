@@ -68,17 +68,6 @@ fn push_multiline_block<'a>(
     }
 }
 
-fn estimate_wrapped_lines(lines: &[Line<'_>], inner_width: usize) -> usize {
-    let w = inner_width.max(1);
-    lines
-        .iter()
-        .map(|l| {
-            let chars: usize = l.spans.iter().map(|s| s.content.chars().count()).sum();
-            chars.max(1).div_ceil(w)
-        })
-        .sum()
-}
-
 /// Render the full Hermes TUI frame (works identically on `CrosstermBackend` and `TestBackend`).
 pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
     let accent = parse_hex_color(
@@ -176,13 +165,23 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
 
     for entry in &app.transcript {
         if let Some(ref think) = entry.thinking {
-            push_multiline_block(
-                &mut lines,
-                format!("{ts_prefix}[think] "),
-                think_style,
-                think,
-                think_style,
-            );
+            if app.show_thinking {
+                push_multiline_block(
+                    &mut lines,
+                    format!("{ts_prefix}[think] "),
+                    think_style,
+                    think,
+                    think_style,
+                );
+            } else {
+                let char_count = think.chars().count();
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "{ts_prefix}[think] (tersembunyi, {char_count} karakter — tekan Ctrl+T untuk buka)"
+                    ),
+                    think_style,
+                )));
+            }
         }
         push_multiline_block(
             &mut lines,
@@ -193,13 +192,33 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
         );
     }
     if !app.streaming_thinking.is_empty() {
-        push_multiline_block(
-            &mut lines,
-            "[think...] ".to_string(),
-            think_style,
-            &app.streaming_thinking,
-            think_style,
-        );
+        if app.show_thinking {
+            push_multiline_block(
+                &mut lines,
+                "[think...] ".to_string(),
+                think_style,
+                &app.streaming_thinking,
+                think_style,
+            );
+        } else {
+            let tail_lines: Vec<&str> = app
+                .streaming_thinking
+                .split('\n')
+                .rev()
+                .take(3)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let preview = tail_lines.join("\n");
+            push_multiline_block(
+                &mut lines,
+                "[think...] ".to_string(),
+                think_style,
+                &preview,
+                think_style,
+            );
+        }
     }
     if !app.streaming_visible.is_empty() {
         push_multiline_block(
@@ -212,24 +231,36 @@ pub fn render_tui(frame: &mut Frame<'_>, app: &TuiApp) {
     }
 
     let viewport_rect = chunks[idx];
-    let inner_w = viewport_rect.width.saturating_sub(2) as usize;
+    let inner_w = viewport_rect.width.saturating_sub(2).max(1);
     let inner_h = viewport_rect.height.saturating_sub(2) as usize;
-    let total_visual = estimate_wrapped_lines(&lines, inner_w);
+    let base_paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // Exact wrapped line count from ratatui's own word-wrap engine (Wave 5 Bug #1).
+    let total_visual = base_paragraph.line_count(inner_w);
     let max_scroll = total_visual.saturating_sub(inner_h) as u16;
-    let effective_scroll = if app.auto_follow || app.scroll_offset == 0 {
+    app.last_max_scroll.set(max_scroll);
+
+    let clamped_offset = app.scroll_offset.min(max_scroll);
+    let effective_scroll = if app.auto_follow || clamped_offset == 0 {
         max_scroll
     } else {
-        max_scroll.saturating_sub(app.scroll_offset)
+        max_scroll.saturating_sub(clamped_offset)
+    };
+    let viewport_title = if !app.auto_follow && clamped_offset > 0 {
+        format!(
+            " {} [SCROLL +{clamped_offset} lines | End/ScrollDown = bottom] ",
+            app.skin.agent_name
+        )
+    } else {
+        format!(" {} ", app.skin.agent_name)
     };
 
-    let viewport = Paragraph::new(lines)
+    let viewport = base_paragraph
         .block(
             Block::default()
-                .title(format!(" {} ", app.skin.agent_name))
+                .title(viewport_title)
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(border_col)),
         )
-        .wrap(Wrap { trim: false })
         .scroll((effective_scroll, 0));
     frame.render_widget(viewport, viewport_rect);
     idx += 1;

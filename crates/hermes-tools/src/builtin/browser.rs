@@ -46,6 +46,123 @@ impl BrowserCdpConfig {
             })
     }
 
+    /// Returns `false` if `HERMES_BROWSER_AUTO_LAUNCH` is explicitly disabled (`false`/`0`/`no`/`off`).
+    pub fn is_auto_launch_enabled() -> bool {
+        !std::env::var("HERMES_BROWSER_AUTO_LAUNCH")
+            .ok()
+            .is_some_and(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "0" | "false" | "no" | "off"
+                )
+            })
+    }
+
+    /// Detect an installed local Chrome, Edge, or Chromium binary on Windows, macOS, or Linux (Wave 5 Bug #3).
+    pub fn detect_local_browser_binary() -> Option<PathBuf> {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if cfg!(windows) {
+            candidates.push(PathBuf::from(
+                r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            ));
+            candidates.push(PathBuf::from(
+                r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+            ));
+            if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+                candidates.push(
+                    PathBuf::from(local_app)
+                        .join("Google")
+                        .join("Chrome")
+                        .join("Application")
+                        .join("chrome.exe"),
+                );
+            }
+            candidates.push(PathBuf::from(
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            ));
+            candidates.push(PathBuf::from(
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ));
+        } else if cfg!(target_os = "macos") {
+            candidates.push(PathBuf::from(
+                "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            ));
+            candidates.push(PathBuf::from(
+                "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            ));
+            candidates.push(PathBuf::from(
+                "/Applications/Chromium.app/Contents/MacOS/Chromium",
+            ));
+        } else {
+            for bin in [
+                "/usr/bin/google-chrome",
+                "/usr/bin/google-chrome-stable",
+                "/usr/bin/chromium",
+                "/usr/bin/chromium-browser",
+                "/usr/bin/microsoft-edge",
+            ] {
+                candidates.push(PathBuf::from(bin));
+            }
+        }
+        candidates.into_iter().find(|p| p.is_file())
+    }
+
+    /// Ensure a usable CDP WebSocket URL: uses explicit `ws_url`/`HERMES_BROWSER_CDP_URL`,
+    /// probes `http://127.0.0.1:9222/json/version`, or auto-launches a detached Chrome/Edge
+    /// instance with a persistent `<HERMES_HOME>/chrome-profile` (Wave 5 Bug #3).
+    pub async fn ensure_ws_url(&self, args: &Value) -> std::result::Result<String, String> {
+        if let Some(explicit) = self.resolve_ws_url(args) {
+            return self.discover_ws_url(&explicit).await;
+        }
+        const DEFAULT_CDP_HTTP: &str = "http://127.0.0.1:9222";
+        if let Ok(ws) = self.discover_ws_url(DEFAULT_CDP_HTTP).await {
+            *self.ws_url.lock() = Some(ws.clone());
+            return Ok(ws);
+        }
+        if !Self::is_auto_launch_enabled() {
+            return Err(
+                "no CDP WebSocket URL configured and HERMES_BROWSER_AUTO_LAUNCH=false (set HERMES_BROWSER_CDP_URL or pass ws_url)".to_string(),
+            );
+        }
+        let Some(browser_bin) = Self::detect_local_browser_binary() else {
+            return Err(
+                "no CDP WebSocket URL configured and no local Chrome/Edge/Chromium binary found (set HERMES_BROWSER_CDP_URL)".to_string(),
+            );
+        };
+        let profile_dir = hermes_types::paths::HermesPaths::resolve(None)
+            .map(|p| p.home().join("chrome-profile"))
+            .unwrap_or_else(|_| std::env::temp_dir().join("hermes-chrome-profile"));
+        let _ = std::fs::create_dir_all(&profile_dir);
+
+        let mut cmd = std::process::Command::new(&browser_bin);
+        cmd.arg("--remote-debugging-port=9222")
+            .arg(format!("--user-data-dir={}", profile_dir.display()))
+            .arg("--no-first-run")
+            .arg("--no-default-browser-check")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.spawn().map_err(|e| {
+            format!(
+                "failed to auto-launch browser '{}': {e}",
+                browser_bin.display()
+            )
+        })?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            if let Ok(ws) = self.discover_ws_url(DEFAULT_CDP_HTTP).await {
+                *self.ws_url.lock() = Some(ws.clone());
+                return Ok(ws);
+            }
+        }
+        Err(format!(
+            "auto-launched '{}' on port 9222, but CDP endpoint did not become ready within 6s",
+            browser_bin.display()
+        ))
+    }
+
     /// Resolve an HTTP(S) Chrome DevTools URL (e.g. `http://127.0.0.1:9222`) into its
     /// current `webSocketDebuggerUrl` via `GET <base>/json/version` (Wave 3 Bug #10).
     pub async fn discover_ws_url(&self, raw_url: &str) -> std::result::Result<String, String> {
@@ -180,10 +297,9 @@ impl Tool for BrowserCdpTool {
         let Some(method) = args.get("method").and_then(Value::as_str) else {
             return Ok(ToolResult::error("missing required parameter `method`"));
         };
-        let Some(ws_url) = self.cdp.resolve_ws_url(&args) else {
-            return Ok(ToolResult::error(
-                "no CDP WebSocket URL configured (set HERMES_BROWSER_CDP_URL or pass ws_url)",
-            ));
+        let ws_url = match self.cdp.ensure_ws_url(&args).await {
+            Ok(u) => u,
+            Err(e) => return Ok(ToolResult::error(e)),
         };
         let params = args.get("params").cloned().unwrap_or_else(|| json!({}));
         match self.cdp.send_command(&ws_url, method, params).await {
@@ -234,10 +350,9 @@ impl Tool for BrowserExecTool {
     }
 
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolResult> {
-        let Some(ws_url) = self.cdp.resolve_ws_url(&args) else {
-            return Ok(ToolResult::error(
-                "no CDP WebSocket URL configured (set HERMES_BROWSER_CDP_URL or pass ws_url)",
-            ));
+        let ws_url = match self.cdp.ensure_ws_url(&args).await {
+            Ok(u) => u,
+            Err(e) => return Ok(ToolResult::error(e)),
         };
         let mut out = json!({ "status": "ok" });
         if let Some(url) = args.get("url").and_then(Value::as_str) {
@@ -317,10 +432,9 @@ impl Tool for BrowserDialogTool {
 
     async fn execute(&self, args: Value, _ctx: &ToolContext) -> Result<ToolResult> {
         let accept = args.get("accept").and_then(Value::as_bool).unwrap_or(true);
-        let Some(ws_url) = self.cdp.resolve_ws_url(&args) else {
-            return Ok(ToolResult::error(
-                "no CDP WebSocket URL configured (set HERMES_BROWSER_CDP_URL or pass ws_url)",
-            ));
+        let ws_url = match self.cdp.ensure_ws_url(&args).await {
+            Ok(u) => u,
+            Err(e) => return Ok(ToolResult::error(e)),
         };
         let mut params = json!({ "accept": accept });
         if let Some(pt) = args.get("prompt_text").and_then(Value::as_str) {

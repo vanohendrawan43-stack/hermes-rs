@@ -14,11 +14,21 @@ use serde_json::{Value, json};
 use crate::mcp::http::is_loopback_url;
 
 const MAX_EXTRACT_CHARS: usize = 32_000;
+const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36";
 
 fn build_web_client(url: &str) -> std::result::Result<reqwest::Client, reqwest::Error> {
+    build_web_client_with_timeouts(url, Duration::from_secs(10), Duration::from_secs(30))
+}
+
+fn build_web_client_with_timeouts(
+    url: &str,
+    connect_timeout: Duration,
+    total_timeout: Duration,
+) -> std::result::Result<reqwest::Client, reqwest::Error> {
     let mut builder = reqwest::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .user_agent("hermes-rs/1.0.6");
+        .connect_timeout(connect_timeout)
+        .timeout(total_timeout)
+        .user_agent(BROWSER_USER_AGENT);
     if is_loopback_url(url) {
         builder = builder.no_proxy();
     }
@@ -81,14 +91,111 @@ pub fn html_to_markdown_text(html: &str) -> String {
         .to_string()
 }
 
-/// `web_search` tool supporting SearXNG JSON API, Tavily, or DuckDuckGo HTML fallback.
+fn decode_xml_text(raw: &str) -> String {
+    let stripped = raw
+        .trim()
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+        .unwrap_or(raw.trim());
+    stripped
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .trim()
+        .to_string()
+}
+
+/// Parse Bing RSS XML (`https://www.bing.com/search?q=...&format=rss`) into structured
+/// `{ title, url, snippet }` JSON entries (Wave 5 Bug #4).
+pub fn parse_bing_rss_results(xml: &str, limit: usize) -> Vec<Value> {
+    static ITEM_RE: OnceLock<Regex> = OnceLock::new();
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static LINK_RE: OnceLock<Regex> = OnceLock::new();
+    static DESC_RE: OnceLock<Regex> = OnceLock::new();
+
+    #[allow(clippy::expect_used)]
+    let item_re = ITEM_RE.get_or_init(|| Regex::new(r"(?is)<item>(.*?)</item>").expect("item re"));
+    #[allow(clippy::expect_used)]
+    let title_re =
+        TITLE_RE.get_or_init(|| Regex::new(r"(?is)<title>(.*?)</title>").expect("title re"));
+    #[allow(clippy::expect_used)]
+    let link_re = LINK_RE.get_or_init(|| Regex::new(r"(?is)<link>(.*?)</link>").expect("link re"));
+    #[allow(clippy::expect_used)]
+    let desc_re = DESC_RE
+        .get_or_init(|| Regex::new(r"(?is)<description>(.*?)</description>").expect("desc re"));
+
+    let mut out = Vec::new();
+    for cap in item_re.captures_iter(xml).take(limit) {
+        let block = &cap[1];
+        let title = title_re
+            .captures(block)
+            .map(|c| decode_xml_text(&c[1]))
+            .unwrap_or_default();
+        let url = link_re
+            .captures(block)
+            .map(|c| decode_xml_text(&c[1]))
+            .unwrap_or_default();
+        let snippet = desc_re
+            .captures(block)
+            .map(|c| decode_xml_text(&c[1]))
+            .unwrap_or_default();
+        if !title.is_empty() || !url.is_empty() {
+            out.push(json!({
+                "title": title,
+                "url": url,
+                "snippet": snippet,
+            }));
+        }
+    }
+    out
+}
+
+/// `web_search` tool supporting SearXNG JSON API, Tavily (env + `.env`), and resilient
+/// keyless fallback chain: Bing RSS -> DuckDuckGo HTML -> Wikipedia OpenSearch (Wave 5 Bug #4).
 pub struct WebSearchTool {
     search_base_url: Option<String>,
+    tavily_api_key: Option<String>,
+    tavily_base_url: String,
+    bing_rss_url: String,
+    ddg_html_url: String,
+    wiki_opensearch_url: String,
 }
 
 impl WebSearchTool {
     pub fn new(search_base_url: Option<String>) -> Self {
-        Self { search_base_url }
+        Self {
+            search_base_url,
+            tavily_api_key: None,
+            tavily_base_url: "https://api.tavily.com/search".to_string(),
+            bing_rss_url: "https://www.bing.com/search".to_string(),
+            ddg_html_url: "https://html.duckduckgo.com/html/".to_string(),
+            wiki_opensearch_url: "https://en.wikipedia.org/w/api.php".to_string(),
+        }
+    }
+
+    pub fn with_tavily_api_key(mut self, api_key: Option<String>) -> Self {
+        self.tavily_api_key = api_key.filter(|s| !s.trim().is_empty());
+        self
+    }
+
+    pub fn with_fallback_endpoints(
+        mut self,
+        bing_rss_url: impl Into<String>,
+        ddg_html_url: impl Into<String>,
+        wiki_opensearch_url: impl Into<String>,
+    ) -> Self {
+        self.bing_rss_url = bing_rss_url.into();
+        self.ddg_html_url = ddg_html_url.into();
+        self.wiki_opensearch_url = wiki_opensearch_url.into();
+        self
+    }
+
+    pub fn with_tavily_base_url(mut self, url: impl Into<String>) -> Self {
+        self.tavily_base_url = url.into();
+        self
     }
 }
 
@@ -193,59 +300,140 @@ impl Tool for WebSearchTool {
             ));
         }
 
-        // Priority 2: Tavily API if TAVILY_API_KEY is configured.
-        if let Ok(api_key) = std::env::var("TAVILY_API_KEY")
-            && !api_key.trim().is_empty()
-        {
-            let url = "https://api.tavily.com/search";
-            let client = match build_web_client(url) {
-                Ok(c) => c,
-                Err(e) => return Ok(ToolResult::error(format!("HTTP client error: {e}"))),
-            };
-            let resp = match client
-                .post(url)
-                .json(&json!({
-                    "api_key": api_key,
-                    "query": query,
-                    "max_results": limit,
-                }))
-                .send()
-                .await
+        // Priority 2: Tavily API if TAVILY_API_KEY is configured (OS env or `.env`).
+        let tavily_key = std::env::var("TAVILY_API_KEY")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.tavily_api_key.clone());
+        if let Some(api_key) = tavily_key {
+            let url = self.tavily_base_url.as_str();
+            if let Ok(client) =
+                build_web_client_with_timeouts(url, Duration::from_secs(5), Duration::from_secs(15))
+                && let Ok(resp) = client
+                    .post(url)
+                    .json(&json!({
+                        "api_key": api_key,
+                        "query": query,
+                        "max_results": limit,
+                    }))
+                    .send()
+                    .await
+                && resp.status().is_success()
+                && let Ok(body) = resp.json::<Value>().await
             {
-                Ok(r) => r,
-                Err(e) => return Ok(ToolResult::error(format!("Tavily search failed: {e}"))),
-            };
-            let body: Value = match resp.json().await {
-                Ok(v) => v,
-                Err(e) => return Ok(ToolResult::error(format!("invalid Tavily JSON: {e}"))),
-            };
-            return Ok(ToolResult::text(
-                json!({
-                    "query": query,
-                    "results": body.get("results").cloned().unwrap_or_else(|| json!([])),
-                })
-                .to_string(),
-            ));
+                return Ok(ToolResult::text(
+                    json!({
+                        "query": query,
+                        "provider": "tavily",
+                        "results": body.get("results").cloned().unwrap_or_else(|| json!([])),
+                    })
+                    .to_string(),
+                ));
+            }
         }
 
-        // Priority 3: Keyless DuckDuckGo HTML fallback.
-        let url = "https://html.duckduckgo.com/html/";
-        let client = match build_web_client(url) {
-            Ok(c) => c,
-            Err(e) => return Ok(ToolResult::error(format!("HTTP client error: {e}"))),
-        };
-        let resp = match client.get(url).query(&[("q", query)]).send().await {
-            Ok(r) => r,
-            Err(e) => return Ok(ToolResult::error(format!("web_search request failed: {e}"))),
-        };
-        let html = resp.text().await.unwrap_or_default();
-        let text = html_to_markdown_text(&html);
-        Ok(ToolResult::text(
-            json!({
-                "query": query,
-                "content": text.chars().take(8000).collect::<String>(),
-            })
-            .to_string(),
+        // Priority 3: Keyless fallback chain with fast 5s connect timeout (Wave 5 Bug #4):
+        // (a) Bing RSS XML (unblocked in Indonesia & clean structured XML)
+        if let Ok(client) = build_web_client_with_timeouts(
+            &self.bing_rss_url,
+            Duration::from_secs(5),
+            Duration::from_secs(12),
+        ) && let Ok(resp) = client
+            .get(&self.bing_rss_url)
+            .query(&[("q", query), ("format", "rss")])
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(xml) = resp.text().await
+        {
+            let results = parse_bing_rss_results(&xml, limit);
+            if !results.is_empty() {
+                return Ok(ToolResult::text(
+                    json!({
+                        "query": query,
+                        "provider": "bing_rss",
+                        "results": results,
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+
+        // (b) DuckDuckGo HTML fallback
+        if let Ok(client) = build_web_client_with_timeouts(
+            &self.ddg_html_url,
+            Duration::from_secs(5),
+            Duration::from_secs(12),
+        ) && let Ok(resp) = client
+            .get(&self.ddg_html_url)
+            .query(&[("q", query)])
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(html) = resp.text().await
+        {
+            let text = html_to_markdown_text(&html);
+            let snippet: String = text.chars().take(4000).collect();
+            if !snippet.trim().is_empty() {
+                return Ok(ToolResult::text(
+                    json!({
+                        "query": query,
+                        "provider": "duckduckgo",
+                        "results": [{ "title": query, "url": self.ddg_html_url, "snippet": snippet }],
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+
+        // (c) Wikipedia OpenSearch API fallback
+        let limit_str = limit.to_string();
+        if let Ok(client) = build_web_client_with_timeouts(
+            &self.wiki_opensearch_url,
+            Duration::from_secs(5),
+            Duration::from_secs(12),
+        ) && let Ok(resp) = client
+            .get(&self.wiki_opensearch_url)
+            .query(&[
+                ("action", "opensearch"),
+                ("search", query),
+                ("limit", limit_str.as_str()),
+                ("format", "json"),
+            ])
+            .send()
+            .await
+            && resp.status().is_success()
+            && let Ok(arr) = resp.json::<Value>().await
+            && let Some(titles) = arr.get(1).and_then(Value::as_array)
+        {
+            let descs = arr.get(2).and_then(Value::as_array);
+            let urls = arr.get(3).and_then(Value::as_array);
+            let results: Vec<Value> = titles
+                .iter()
+                .enumerate()
+                .take(limit)
+                .map(|(i, t)| {
+                    json!({
+                        "title": t.as_str().unwrap_or(""),
+                        "url": urls.and_then(|u| u.get(i)).and_then(Value::as_str).unwrap_or(""),
+                        "snippet": descs.and_then(|d| d.get(i)).and_then(Value::as_str).unwrap_or(""),
+                    })
+                })
+                .collect();
+            if !results.is_empty() {
+                return Ok(ToolResult::text(
+                    json!({
+                        "query": query,
+                        "provider": "wikipedia",
+                        "results": results,
+                    })
+                    .to_string(),
+                ));
+            }
+        }
+
+        Ok(ToolResult::error(
+            "web_search failed across all configured and fallback providers (Bing RSS, DuckDuckGo, Wikipedia)",
         ))
     }
 }

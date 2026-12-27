@@ -9,13 +9,17 @@
 
 pub mod render;
 
+use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -392,6 +396,10 @@ pub struct TuiApp {
     pub scroll_offset: u16,
     /// Automatically follow the latest streamed transcript lines until user scrolls up.
     pub auto_follow: bool,
+    /// Whether full `[think]` reasoning blocks are expanded (`false` = collapsed, `Ctrl+T` toggles).
+    pub show_thinking: bool,
+    /// Exact maximum scroll range reported by `ratatui::widgets::Paragraph::line_count` on last render.
+    pub last_max_scroll: Cell<u16>,
     pub should_quit: bool,
 }
 
@@ -418,12 +426,54 @@ impl TuiApp {
             pending_clarify_reply: None,
             pending_resume_reply: None,
             turn_in_flight: false,
-            status_notice: "Ready — Enter to send, Shift+Enter for newline, /help for commands"
-                .to_string(),
+            status_notice:
+                "Ready — Enter=send, Shift+Enter=newline, Ctrl+T=toggle think, Scroll/PgUp=scroll"
+                    .to_string(),
             scroll_offset: 0,
             auto_follow: true,
+            show_thinking: false,
+            last_max_scroll: Cell::new(0),
             should_quit: false,
         }
+    }
+
+    pub fn scroll_up(&mut self, lines: u16) {
+        self.auto_follow = false;
+        let max_s = self.last_max_scroll.get();
+        let next = self.scroll_offset.saturating_add(lines);
+        self.scroll_offset = if max_s > 0 { next.min(max_s) } else { next };
+    }
+
+    pub fn scroll_down(&mut self, lines: u16) {
+        self.scroll_offset = self.scroll_offset.saturating_sub(lines);
+        if self.scroll_offset == 0 {
+            self.auto_follow = true;
+        }
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        let max_s = self.last_max_scroll.get();
+        self.auto_follow = false;
+        self.scroll_offset = if max_s > 0 { max_s } else { u16::MAX / 2 };
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll_offset = 0;
+        self.auto_follow = true;
+    }
+
+    /// Process a terminal mouse event (`ScrollUp` / `ScrollDown`, Wave 5 Bug #1).
+    pub fn handle_mouse_event(&mut self, mouse: MouseEvent) -> TuiAction {
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll_up(3);
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll_down(3);
+            }
+            _ => {}
+        }
+        TuiAction::None
     }
 
     /// Open an interactive modal from a `TuiModalRequest`.
@@ -636,6 +686,21 @@ impl TuiApp {
             self.status_notice = "Interrupt requested (Ctrl+C)".to_string();
             return TuiAction::Interrupt;
         }
+        // Ctrl+T toggles expanded `[think]` reasoning blocks (Wave 5 Bug #2).
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T'))
+        {
+            self.show_thinking = !self.show_thinking;
+            self.status_notice = format!(
+                "Thinking blocks: {}",
+                if self.show_thinking {
+                    "EXPANDED (Ctrl+T to collapse)"
+                } else {
+                    "COLLAPSED (Ctrl+T to expand)"
+                }
+            );
+            return TuiAction::None;
+        }
 
         // Modal key handling takes precedence.
         if let Some(modal) = self.modal.take() {
@@ -765,6 +830,18 @@ impl TuiApp {
                     self.status_notice = format!("Shell escape: {shell_cmd}");
                     return TuiAction::RunShellEscape(shell_cmd);
                 }
+                if submitted.eq_ignore_ascii_case("/think") {
+                    self.show_thinking = !self.show_thinking;
+                    self.status_notice = format!(
+                        "Thinking blocks: {}",
+                        if self.show_thinking {
+                            "EXPANDED"
+                        } else {
+                            "COLLAPSED"
+                        }
+                    );
+                    return TuiAction::None;
+                }
                 if submitted.starts_with('/') {
                     self.slash_state.message_count = self.transcript.len();
                     if let Some(outcome) = dispatch_slash_command(&submitted, &mut self.slash_state)
@@ -812,31 +889,43 @@ impl TuiApp {
                 TuiAction::None
             }
             KeyCode::Home => {
-                self.composer.move_home();
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.scroll_to_top();
+                } else {
+                    self.composer.move_home();
+                }
                 TuiAction::None
             }
             KeyCode::End => {
-                self.composer.move_end();
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.scroll_to_bottom();
+                } else {
+                    self.composer.move_end();
+                }
                 TuiAction::None
             }
             KeyCode::Up => {
-                self.composer.history_prev();
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.scroll_up(3);
+                } else {
+                    self.composer.history_prev();
+                }
                 TuiAction::None
             }
             KeyCode::Down => {
-                self.composer.history_next();
+                if key.modifiers.contains(KeyModifiers::SHIFT) {
+                    self.scroll_down(3);
+                } else {
+                    self.composer.history_next();
+                }
                 TuiAction::None
             }
             KeyCode::PageUp => {
-                self.auto_follow = false;
-                self.scroll_offset = self.scroll_offset.saturating_add(5);
+                self.scroll_up(5);
                 TuiAction::None
             }
             KeyCode::PageDown => {
-                self.scroll_offset = self.scroll_offset.saturating_sub(5);
-                if self.scroll_offset == 0 {
-                    self.auto_follow = true;
-                }
+                self.scroll_down(5);
                 TuiAction::None
             }
             KeyCode::Char(c) => {
@@ -856,7 +945,12 @@ impl Drop for TerminalRestoreGuard {
     fn drop(&mut self) {
         let _ = disable_raw_mode();
         let mut out = io::stdout();
-        let _ = execute!(out, LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = execute!(
+            out,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
     }
 }
 
@@ -873,7 +967,7 @@ pub async fn run_interactive_tui(
 ) -> Result<(), String> {
     enable_raw_mode().map_err(|e| format!("failed to enable raw mode: {e}"))?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)
+    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
         .map_err(|e| format!("failed to enter alternate screen: {e}"))?;
     let _restore_guard = TerminalRestoreGuard;
     let backend = CrosstermBackend::new(stdout);
@@ -932,14 +1026,21 @@ pub async fn run_interactive_tui(
                 .draw(|f| render::render_tui(f, &app))
                 .map_err(|e| format!("TUI render failed: {e}"))?;
 
-            // 4. Non-blocking keyboard poll (20ms).
+            // 4. Non-blocking keyboard & mouse poll (20ms).
             if event::poll(Duration::from_millis(20)).unwrap_or(false)
-                && let Ok(Event::Key(key)) = event::read()
+                && let Ok(ev) = event::read()
             {
-                if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-                    continue;
-                }
-                match app.handle_key_event(key) {
+                let action = match ev {
+                    Event::Mouse(mouse) => app.handle_mouse_event(mouse),
+                    Event::Key(key) => {
+                        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+                            continue;
+                        }
+                        app.handle_key_event(key)
+                    }
+                    _ => TuiAction::None,
+                };
+                match action {
                     TuiAction::Quit => break,
                     TuiAction::Interrupt => {
                         interrupts.interrupt(Some("Ctrl+C"), false).await;

@@ -276,3 +276,13 @@ pub fn register_semantic_search_tool(
     let tool = SessionSearchTool::new(db, auxiliary_llm).with_semantic_index(index);
     registry.register(Arc::new(tool), false, true)
 }
+
+/// Replace `web_search` in `registry` with `.env`-sourced `SEARXNG_URL` & `TAVILY_API_KEY` (Wave 5 Bug #4).
+pub fn register_web_search_with_env(
+    registry: &ToolRegistry,
+    searxng_url: Option<String>,
+    tavily_api_key: Option<String>,
+) -> Result<()> {
+    let tool = WebSearchTool::new(searxng_url).with_tavily_api_key(tavily_api_key);
+    registry.register(Arc::new(tool), false, true)
+}
