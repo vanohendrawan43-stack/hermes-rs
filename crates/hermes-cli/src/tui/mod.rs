@@ -289,6 +289,7 @@ pub enum TuiAction {
     RunShellEscape(String),
     Slash(SlashOutcome),
     Interrupt,
+    Redraw,
     ModalDecision { modal: String, choice: String },
     Quit,
 }
@@ -686,6 +687,13 @@ impl TuiApp {
             self.status_notice = "Interrupt requested (Ctrl+C)".to_string();
             return TuiAction::Interrupt;
         }
+        // Ctrl+L forces a full terminal clear & redraw (Wave 6 Bug #1).
+        if key.modifiers.contains(KeyModifiers::CONTROL)
+            && matches!(key.code, KeyCode::Char('l') | KeyCode::Char('L'))
+        {
+            self.status_notice = "Full redraw requested (Ctrl+L)".to_string();
+            return TuiAction::Redraw;
+        }
         // Ctrl+T toggles expanded `[think]` reasoning blocks (Wave 5 Bug #2).
         if key.modifiers.contains(KeyModifiers::CONTROL)
             && matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T'))
@@ -830,6 +838,10 @@ impl TuiApp {
                     self.status_notice = format!("Shell escape: {shell_cmd}");
                     return TuiAction::RunShellEscape(shell_cmd);
                 }
+                if submitted.eq_ignore_ascii_case("/redraw") {
+                    self.status_notice = "Full redraw requested (/redraw)".to_string();
+                    return TuiAction::Redraw;
+                }
                 if submitted.eq_ignore_ascii_case("/think") {
                     self.show_thinking = !self.show_thinking;
                     self.status_notice = format!(
@@ -943,6 +955,7 @@ struct TerminalRestoreGuard;
 
 impl Drop for TerminalRestoreGuard {
     fn drop(&mut self) {
+        hermes_types::redaction::set_log_file_redirect(None);
         let _ = disable_raw_mode();
         let mut out = io::stdout();
         let _ = execute!(
@@ -965,6 +978,8 @@ pub async fn run_interactive_tui(
     slash_state: SlashSessionState,
     mut modal_rx: Option<mpsc::UnboundedReceiver<TuiModalRequest>>,
 ) -> Result<(), String> {
+    // Redirect all `log_stderr` output to `$HERMES_HOME/logs/tui.log` while TUI owns alternate screen (Wave 6).
+    hermes_types::redaction::set_log_file_redirect(Some(paths.home().join("logs").join("tui.log")));
     enable_raw_mode().map_err(|e| format!("failed to enable raw mode: {e}"))?;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen, EnableMouseCapture)
@@ -1045,6 +1060,10 @@ pub async fn run_interactive_tui(
                     TuiAction::Interrupt => {
                         interrupts.interrupt(Some("Ctrl+C"), false).await;
                         app.status_notice = "Interrupt signalled (Ctrl+C)".to_string();
+                    }
+                    TuiAction::Redraw => {
+                        let _ = terminal.clear();
+                        app.status_notice = "Screen redrawn (Ctrl+L)".to_string();
                     }
                     TuiAction::ModalDecision { modal, choice } => {
                         app.resolve_modal_decision(&modal, &choice);

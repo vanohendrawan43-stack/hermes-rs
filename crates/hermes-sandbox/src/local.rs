@@ -124,6 +124,13 @@ impl TerminalBackend for LocalBackend {
         {
             cmd.process_group(0);
         }
+        // On Windows, detach child processes from console window so subprocesses never leak
+        // raw console/stderr bytes into an active TUI alternate screen (Wave 6).
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
 
         // Apply persistent env snapshot + per-call env overrides.
         {
@@ -243,6 +250,13 @@ impl TerminalBackend for LocalBackend {
         #[cfg(unix)]
         {
             cmd.process_group(0);
+        }
+        // On Windows, detach child processes from console window so subprocesses never leak
+        // raw console/stderr bytes into an active TUI alternate screen (Wave 6).
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
         let child = cmd.spawn()?;

@@ -496,11 +496,41 @@ pub fn sanitize_error_text(text: &str) -> String {
     Redactor::new(true).redact_text(text)
 }
 
-/// Emit a structured, automatically secret-redacted diagnostic line to `stderr` (`journalctl`-ready).
+static LOG_FILE_REDIRECT: LazyLock<RwLock<Option<std::path::PathBuf>>> =
+    LazyLock::new(|| RwLock::new(None));
+
+/// Redirect `log_stderr` output to a file (used while `hermes --tui` owns the alternate screen
+/// so raw `stderr` never corrupts the TUI frame) or pass `None` to restore `stderr` (Wave 6).
+pub fn set_log_file_redirect(path: Option<std::path::PathBuf>) {
+    *LOG_FILE_REDIRECT.write() = path;
+}
+
+/// Inspect the current `log_stderr` redirect file path, if any.
+pub fn log_file_redirect() -> Option<std::path::PathBuf> {
+    LOG_FILE_REDIRECT.read().clone()
+}
+
+/// Emit a structured, automatically secret-redacted diagnostic line to `stderr` (`journalctl`-ready)
+/// or to the active TUI log file when `set_log_file_redirect(Some(...))` is set.
 pub fn log_stderr(level: &str, component: &str, message: &str) {
     let safe = Redactor::new(true).redact_text(message);
     let ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
-    eprintln!("[{ts} {level} {component}] {safe}");
+    let line = format!("[{ts} {level} {component}] {safe}");
+    if let Some(path) = LOG_FILE_REDIRECT.read().clone() {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        {
+            use std::io::Write;
+            let _ = writeln!(file, "{line}");
+        }
+        return;
+    }
+    eprintln!("{line}");
 }
 
 fn is_redaction_marker(val: &str) -> bool {

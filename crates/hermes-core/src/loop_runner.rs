@@ -21,7 +21,9 @@ use hermes_types::traits::{BudgetVerdict, RuntimeTelemetryEvent, ToolContext};
 use hermes_types::wire::{Message, MessageContent, Role, StreamEvent, TokenUsage, ToolCall};
 
 use crate::agent::{AIAgent, TurnEvent, TurnOutcome};
-use crate::compaction::ContextCompressor;
+use crate::compaction::{
+    ContextCompressor, MAX_SINGLE_TOOL_RESULT_CHARS, emergency_compact, truncate_head_tail,
+};
 use crate::sanitize::{repair_tool_call_arguments, strip_leaked_xml_tools, strip_think_blocks};
 use crate::state_machine::{
     CONTINUATION_NUDGE_TEXT, TurnAction, decide_turn_action, is_context_overflow_error,
@@ -385,9 +387,22 @@ async fn run_conversation_inner(agent: &mut AIAgent, user_input: &str) -> CoreRe
                         });
                     }
                     turn_tool_calls.push(tc.clone());
-                    turn_tool_results.push((tc.function.name.clone(), res.content.as_text()));
-                    let tool_msg =
-                        Message::tool_result(tc.id.clone(), tc.function.name.clone(), res.content);
+                    let raw_tool_text = res.content.as_text();
+                    let bounded_content =
+                        if raw_tool_text.chars().count() > MAX_SINGLE_TOOL_RESULT_CHARS {
+                            MessageContent::Text(truncate_head_tail(
+                                &raw_tool_text,
+                                MAX_SINGLE_TOOL_RESULT_CHARS,
+                            ))
+                        } else {
+                            res.content
+                        };
+                    turn_tool_results.push((tc.function.name.clone(), bounded_content.as_text()));
+                    let tool_msg = Message::tool_result(
+                        tc.id.clone(),
+                        tc.function.name.clone(),
+                        bounded_content,
+                    );
                     agent.push_and_persist(tool_msg)?;
                 }
 
@@ -643,6 +658,30 @@ async fn call_api_with_retry(
             Err(err) if is_context_overflow_error(&err) && !compacted_on_overflow => {
                 compacted_on_overflow = true;
                 run_compaction_under_fence(agent, max_tokens as usize).await?;
+                // If normal compaction left a giant tail (e.g. <20 messages with huge tool outputs),
+                // escalate to `emergency_compact` so the retry fits within model context (Wave 6).
+                let usable = agent
+                    .config
+                    .context_length
+                    .saturating_sub(max_tokens as usize)
+                    .max(4096);
+                let target_tokens = (usable * 3) / 4;
+                let before_emergency = ContextCompressor::estimate_tokens(&agent.messages);
+                if before_emergency > target_tokens || before_emergency > 0 {
+                    let fence = agent.interrupts.fence();
+                    let _write_guard = fence.write().await;
+                    let compacted = emergency_compact(&agent.messages, target_tokens);
+                    let after_emergency = ContextCompressor::estimate_tokens(&compacted);
+                    log_stderr(
+                        "WARN",
+                        "core",
+                        &format!(
+                            "context overflow emergency_compact: {before_emergency} -> {after_emergency} est. tokens (target={target_tokens})"
+                        ),
+                    );
+                    agent.messages = compacted;
+                    agent.prompt_builder.invalidate();
+                }
             }
             Err(err)
                 if err.is_unauthorized()
