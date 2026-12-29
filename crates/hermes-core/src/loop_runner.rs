@@ -56,6 +56,14 @@ impl Drop for TurnLeaseGuard {
 
 /// Execute one complete user turn through the Hermes runtime loop.
 pub async fn run_conversation(agent: &mut AIAgent, user_input: &str) -> CoreResult<TurnOutcome> {
+    run_conversation_content(agent, MessageContent::Text(user_input.to_string())).await
+}
+
+/// Execute one complete user turn with plain text or multimodal `MessageContent::Parts`.
+pub async fn run_conversation_content(
+    agent: &mut AIAgent,
+    user_content: MessageContent,
+) -> CoreResult<TurnOutcome> {
     let session_id = agent.session_id.clone();
     let lease_holder = format!("hermes-rs-{}", std::process::id());
 
@@ -74,10 +82,13 @@ pub async fn run_conversation(agent: &mut AIAgent, user_input: &str) -> CoreResu
         None
     };
 
-    run_conversation_inner(agent, user_input).await
+    run_conversation_inner(agent, user_content).await
 }
 
-async fn run_conversation_inner(agent: &mut AIAgent, user_input: &str) -> CoreResult<TurnOutcome> {
+async fn run_conversation_inner(
+    agent: &mut AIAgent,
+    user_content: MessageContent,
+) -> CoreResult<TurnOutcome> {
     let turn_token = agent.interrupts.begin_turn(&agent.session_id);
     let started = Instant::now();
 
@@ -91,7 +102,7 @@ async fn run_conversation_inner(agent: &mut AIAgent, user_input: &str) -> CoreRe
     agent.checkpoints.record(agent.messages.len(), "turn_start");
 
     // Append and persist the user turn.
-    let user_msg = Message::user(user_input);
+    let user_msg = Message::user(user_content);
     agent.push_and_persist(user_msg)?;
     agent.review_signals.record_user_turn();
 

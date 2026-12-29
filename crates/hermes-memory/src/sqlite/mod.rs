@@ -365,6 +365,18 @@ impl SessionDb {
         })
     }
 
+    /// Soft-delete / archive a session so it no longer appears in active session listings.
+    pub fn archive_session(&self, id: &str) -> MemoryResult<bool> {
+        let now = unix_now();
+        self.with_write_tx(|conn| {
+            let changed = conn.execute(
+                "UPDATE sessions SET archived = 1, hidden = 1, ended_at = COALESCE(ended_at, ?2), last_activity_at = ?2 WHERE id = ?1",
+                params![id, now],
+            )?;
+            Ok(changed > 0)
+        })
+    }
+
     /// Append a canonical `Message` to `messages` and bump `sessions.message_count`.
     pub fn append_message(&self, session_id: &str, msg: &Message) -> MemoryResult<i64> {
         let now = unix_now();

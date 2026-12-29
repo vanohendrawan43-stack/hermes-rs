@@ -437,6 +437,7 @@ async fn test_wave2c_webhook_console_tray_and_bot_chain_antiloop() {
         message_type: MessageType::Text,
         source: src,
         metadata: std::collections::HashMap::new(),
+        attachments: Vec::new(),
     };
     runner
         .inbound

@@ -500,6 +500,7 @@ async fn test_wave3_gateway_stop_new_typing_and_approval_notification() {
             message_type: MessageType::Text,
             source: src,
             metadata: HashMap::new(),
+            attachments: Vec::new(),
         }
     };
 

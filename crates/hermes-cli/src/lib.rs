@@ -12,6 +12,7 @@ pub mod slash;
 pub mod subcommands;
 pub mod tui;
 pub mod tui_gateway;
+pub mod updater;
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;

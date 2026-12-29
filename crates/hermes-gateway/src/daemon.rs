@@ -8,16 +8,20 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use hermes_core::agent::AIAgent;
 use hermes_types::redaction::{log_stderr, sanitize_error_text};
 use hermes_types::traits::{RuntimeTelemetryEvent, TelemetrySink};
+use hermes_types::wire::{ContentPart, ImageUrl, MessageContent};
 use parking_lot::Mutex;
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use crate::GatewayAgentFactory;
-use crate::adapter::{MessageEvent, PlatformAdapter, TwoStageMessageGuard, WebhookDispatchResult};
+use crate::adapter::{
+    AttachmentKind, MessageEvent, PlatformAdapter, TwoStageMessageGuard, WebhookDispatchResult,
+};
 use crate::bots::{BotChainGuard, BotRoster, DEFAULT_MAX_HOPS, NO_REPLY_MARKER};
 use crate::ipc::{ControlIpcServer, default_control_handler};
 use crate::pairing::{PairingStore, RequestCodeOutcome};
@@ -56,6 +60,12 @@ impl TokenLock {
 /// Active outbound route `(adapter, chat_id)` for an in-flight session.
 pub type ActiveRoute = (Arc<dyn PlatformAdapter>, String);
 
+/// Optional async speech-to-text hook for transcribing inbound voice/audio attachments.
+#[async_trait]
+pub trait AudioTranscriber: Send + Sync {
+    async fn transcribe(&self, audio_path: &Path) -> Result<String, String>;
+}
+
 /// Shared inbound runtime state cloned into spawned polling & webhook tasks.
 pub struct InboundRuntime {
     pub guard: Arc<TwoStageMessageGuard>,
@@ -66,6 +76,7 @@ pub struct InboundRuntime {
     pub bot_roster: Mutex<BotRoster>,
     pub agent_factory: Mutex<Option<GatewayAgentFactory>>,
     pub telemetry: Mutex<Option<Arc<dyn TelemetrySink>>>,
+    pub stt_transcriber: Mutex<Option<Arc<dyn AudioTranscriber>>>,
     pub sessions: AsyncMutex<BTreeMap<String, Arc<AsyncMutex<AIAgent>>>>,
     pub interrupts: Mutex<BTreeMap<String, Arc<hermes_core::interrupt::InterruptController>>>,
     pub active_routes: Mutex<BTreeMap<String, ActiveRoute>>,
@@ -82,9 +93,106 @@ impl InboundRuntime {
             bot_roster: Mutex::new(BotRoster::default()),
             agent_factory: Mutex::new(None),
             telemetry: Mutex::new(None),
+            stt_transcriber: Mutex::new(None),
             sessions: AsyncMutex::new(BTreeMap::new()),
             interrupts: Mutex::new(BTreeMap::new()),
             active_routes: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    pub fn set_stt_transcriber(&self, transcriber: Option<Arc<dyn AudioTranscriber>>) {
+        *self.stt_transcriber.lock() = transcriber;
+    }
+
+    /// Build `MessageContent` for an inbound `MessageEvent`, converting image attachments
+    /// into multimodal `ContentPart::ImageUrl` data URLs, document attachments into local-path
+    /// context blocks, and audio/voice attachments into STT transcripts (when configured) or
+    /// local-path + duration metadata.
+    async fn build_inbound_content(&self, event: &MessageEvent) -> MessageContent {
+        if event.attachments.is_empty() {
+            return MessageContent::Text(event.text.clone());
+        }
+
+        let mut notes: Vec<String> = Vec::new();
+        let mut image_parts: Vec<ContentPart> = Vec::new();
+        let stt = self.stt_transcriber.lock().clone();
+
+        for att in &event.attachments {
+            match att.kind {
+                AttachmentKind::Image => {
+                    notes.push(format!(
+                        "[Attached Image: file_name={}, mime={}, size={} bytes, local_path={}]",
+                        att.file_name, att.mime_type, att.size_bytes, att.local_path
+                    ));
+                    if let Some(ref b64) = att.base64_data {
+                        image_parts.push(ContentPart::ImageUrl {
+                            image_url: ImageUrl {
+                                url: format!("data:{};base64,{b64}", att.mime_type),
+                                detail: Some("auto".to_string()),
+                            },
+                        });
+                    }
+                }
+                AttachmentKind::Document => {
+                    notes.push(format!(
+                        "[Attached Document: file_name={}, mime={}, size={} bytes, local_path={}]\n\
+                         You can inspect this file using `read_file` or `execute_code`.",
+                        att.file_name, att.mime_type, att.size_bytes, att.local_path
+                    ));
+                }
+                AttachmentKind::Audio => {
+                    let dur = att
+                        .duration_secs
+                        .map(|d| format!(", duration={d}s"))
+                        .unwrap_or_default();
+                    if let Some(ref transcriber) = stt {
+                        match transcriber.transcribe(Path::new(&att.local_path)).await {
+                            Ok(transcript) if !transcript.trim().is_empty() => {
+                                notes.push(format!(
+                                    "[Voice Transcript ({}{dur})]: {}",
+                                    att.file_name,
+                                    transcript.trim()
+                                ));
+                                continue;
+                            }
+                            Ok(_) => {}
+                            Err(e) => {
+                                log_stderr(
+                                    "WARN",
+                                    "gateway",
+                                    &format!(
+                                        "STT transcription failed for {}: {}",
+                                        att.file_name,
+                                        sanitize_error_text(&e)
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    notes.push(format!(
+                        "[Attached Audio: file_name={}, mime={}, size={} bytes{dur}, local_path={}]",
+                        att.file_name, att.mime_type, att.size_bytes, att.local_path
+                    ));
+                }
+            }
+        }
+
+        let joined_notes = notes.join("\n");
+        let combined_text = if event.text.trim().is_empty() {
+            joined_notes
+        } else {
+            format!("{}\n\n{joined_notes}", event.text.trim())
+        };
+
+        if image_parts.is_empty() {
+            MessageContent::Text(combined_text)
+        } else {
+            let mut parts = Vec::with_capacity(image_parts.len() + 1);
+            parts.push(ContentPart::Text {
+                text: combined_text,
+            });
+            parts.extend(image_parts);
+            MessageContent::Parts(parts)
         }
     }
 
@@ -392,8 +500,9 @@ impl InboundRuntime {
             (Arc::clone(&adapter), chat_id.to_string()),
         );
 
+        let user_content = self.build_inbound_content(&event).await;
         let mut agent = agent_arc.lock().await;
-        let reply_text = match agent.run_conversation(&event.text).await {
+        let reply_text = match agent.run_conversation_content(user_content).await {
             Ok(outcome) => {
                 if outcome.final_text.trim().is_empty() {
                     "(No response generated.)".to_string()

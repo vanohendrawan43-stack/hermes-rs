@@ -135,6 +135,7 @@ impl TeamsAdapter {
             message_type: MessageType::Text,
             source,
             metadata,
+            attachments: Vec::new(),
         })
     }
 }

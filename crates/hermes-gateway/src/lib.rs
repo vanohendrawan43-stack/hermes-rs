@@ -21,3 +21,7 @@ use hermes_core::agent::AIAgent;
 /// Injectable factory producing a live `AIAgent` for a gateway session key/id and optional model.
 pub type GatewayAgentFactory =
     Arc<dyn Fn(&str, Option<&str>) -> Result<AIAgent, String> + Send + Sync + 'static>;
+
+/// Injectable profile-aware factory producing a live `AIAgent` for `(profile, session_id, model)`.
+pub type ProfileAgentFactory =
+    Arc<dyn Fn(&str, &str, Option<&str>) -> Result<AIAgent, String> + Send + Sync + 'static>;

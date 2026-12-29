@@ -471,6 +471,11 @@ pub enum Commands {
         #[arg(long = "output-dir")]
         output_dir: Option<std::path::PathBuf>,
     },
+    /// Smart Model Router configuration (`status|enable|disable|set-tier`)
+    Router {
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
     /// Offline Voice Pipeline (`status|transcribe|speak`, Fase 16)
     Voice {
         /// Action: status, transcribe, or speak

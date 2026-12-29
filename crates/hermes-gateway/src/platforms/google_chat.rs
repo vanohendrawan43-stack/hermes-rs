@@ -96,6 +96,7 @@ impl GoogleChatAdapter {
             message_type: MessageType::Text,
             source,
             metadata: HashMap::new(),
+            attachments: Vec::new(),
         })
     }
 }

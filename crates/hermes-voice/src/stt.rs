@@ -90,6 +90,76 @@ impl HttpSttEngine {
             format,
         })
     }
+
+    /// Transcribe arbitrary raw audio bytes (`.ogg`, `.mp3`, `.wav`, etc.) directly via multipart upload.
+    pub async fn transcribe_raw_audio(
+        &self,
+        bytes: &[u8],
+        file_name: &str,
+        mime_type: &str,
+    ) -> VoiceResult<SttTranscript> {
+        let boundary = format!("----hermes-voice-{}", Uuid::new_v4().simple());
+        let mut body = Vec::with_capacity(bytes.len() + 512);
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{}\r\n",
+                self.model
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{file_name}\"\r\nContent-Type: {mime_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let mut req = self
+            .client
+            .post(&self.endpoint_url)
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body);
+        if let Some(ref key) = self.api_key
+            && !key.trim().is_empty()
+        {
+            req = req.bearer_auth(key);
+        }
+
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| VoiceError::Stt(format!("STT HTTP request failed: {e}")))?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(VoiceError::Stt(format!("STT HTTP {status}: {text}")));
+        }
+
+        let raw = resp
+            .text()
+            .await
+            .map_err(|e| VoiceError::Stt(format!("STT response read: {e}")))?;
+        let text = if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            v.get("text")
+                .and_then(|t| t.as_str())
+                .unwrap_or(&raw)
+                .trim()
+                .to_string()
+        } else {
+            raw.trim().to_string()
+        };
+
+        Ok(SttTranscript {
+            text,
+            language: None,
+            duration_ms: None,
+        })
+    }
 }
 
 #[async_trait]

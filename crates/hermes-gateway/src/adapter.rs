@@ -26,6 +26,27 @@ pub enum MessageType {
     System,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttachmentKind {
+    Image,
+    Document,
+    Audio,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InboundAttachment {
+    pub kind: AttachmentKind,
+    pub local_path: String,
+    pub mime_type: String,
+    pub file_name: String,
+    pub size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64_data: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MessageEvent {
     pub message_id: String,
@@ -34,6 +55,8 @@ pub struct MessageEvent {
     pub source: SessionSource,
     #[serde(default)]
     pub metadata: HashMap<String, Value>,
+    #[serde(default)]
+    pub attachments: Vec<InboundAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -23,7 +23,7 @@ use crate::checkpoints::CheckpointManager;
 use crate::compaction::{ContextCompressor, ContextEngine};
 use crate::hooks::HookRunner;
 use crate::interrupt::InterruptController;
-use crate::loop_runner::run_conversation;
+use crate::loop_runner::{run_conversation, run_conversation_content};
 use crate::prompt::{SystemPromptBuilder, SystemPromptInputs};
 
 /// Runtime configuration for an `AIAgent` instance.
@@ -290,5 +290,13 @@ impl AIAgent {
     /// Run one full conversation turn (`run_agent.py::AIAgent.run_conversation`).
     pub async fn run_conversation(&mut self, user_input: &str) -> CoreResult<TurnOutcome> {
         run_conversation(self, user_input).await
+    }
+
+    /// Run one full conversation turn with multimodal `MessageContent` (text + images).
+    pub async fn run_conversation_content(
+        &mut self,
+        user_content: hermes_types::wire::MessageContent,
+    ) -> CoreResult<TurnOutcome> {
+        run_conversation_content(self, user_content).await
     }
 }

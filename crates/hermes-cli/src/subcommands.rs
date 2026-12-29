@@ -93,7 +93,14 @@ pub async fn execute_subcommand(
             }))
             .unwrap_or_default())
         }
+        Commands::Router { args } => handle_router_cli(args, paths, cfg),
         Commands::Model { args } => {
+            if args
+                .first()
+                .is_some_and(|a| a.eq_ignore_ascii_case("router"))
+            {
+                return handle_router_cli(&args[1..], paths, cfg);
+            }
             let positional: Vec<&str> = args
                 .iter()
                 .map(String::as_str)
@@ -440,6 +447,7 @@ pub async fn execute_subcommand(
                             paths.skills_dir(),
                             Some(cron_store),
                         )
+                        .with_home_dir(paths.home().to_path_buf())
                         .with_soul_path(paths.soul_md_path()),
                     );
                     let telemetry_sink: Arc<dyn TelemetrySink> =
@@ -469,6 +477,55 @@ pub async fn execute_subcommand(
                     );
 
                     runner.configure_inbound(factory.clone(), Some(telemetry_sink), &env_map);
+
+                    // Wire optional STT AudioTranscriber for inbound voice notes (Telegram, etc.).
+                    if let Some(stt_key) = crate::lookup_env_key("OPENAI_API_KEY", &env_map) {
+                        let stt_base = cfg
+                            .extensions
+                            .voice
+                            .stt_base_url
+                            .clone()
+                            .unwrap_or_else(|| "https://api.openai.com/v1".to_string());
+                        let stt_model = cfg.extensions.voice.stt_model.clone();
+                        struct VoiceSttBridge {
+                            engine: hermes_voice::stt::HttpSttEngine,
+                        }
+                        #[async_trait::async_trait]
+                        impl hermes_gateway::daemon::AudioTranscriber for VoiceSttBridge {
+                            async fn transcribe(
+                                &self,
+                                audio_path: &std::path::Path,
+                            ) -> Result<String, String> {
+                                let bytes = std::fs::read(audio_path).map_err(|e| e.to_string())?;
+                                let name = audio_path
+                                    .file_name()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("voice.ogg");
+                                let mime = if name.ends_with(".wav") {
+                                    "audio/wav"
+                                } else if name.ends_with(".mp3") {
+                                    "audio/mpeg"
+                                } else {
+                                    "audio/ogg"
+                                };
+                                let res = self
+                                    .engine
+                                    .transcribe_raw_audio(&bytes, name, mime)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                                Ok(res.text)
+                            }
+                        }
+                        if let Ok(engine) = hermes_voice::stt::HttpSttEngine::new(
+                            stt_base,
+                            Some(stt_key),
+                            stt_model,
+                            hermes_voice::stt::HttpSttFormat::OpenAiWhisper,
+                        ) {
+                            let bridge = VoiceSttBridge { engine };
+                            runner.inbound.set_stt_transcriber(Some(Arc::new(bridge)));
+                        }
+                    }
 
                     let cron = Arc::new(CronRunner::new(paths.cron_dir(), factory.clone())?);
                     let adapters = build_configured_all_adapters_from_map(&env_map);
@@ -597,6 +654,15 @@ pub async fn execute_subcommand(
                     let api_srv = if !no_dashboard {
                         let api_key = crate::lookup_env_key("API_SERVER_KEY", &env_map);
                         let bind_addr = format!("127.0.0.1:{dash_port}");
+                        let prof_factory = crate::agent_factory::production_profile_agent_factory(
+                            paths.clone(),
+                            "web_chat",
+                            Some(Arc::clone(&dash_state.telemetry) as Arc<dyn TelemetrySink>),
+                            Some(Arc::clone(&dash_state.approvals)),
+                            None,
+                            Some(Arc::clone(&shared_mcp)),
+                            None,
+                        );
                         let srv = ApiServerHandle::start(
                             &bind_addr,
                             ApiServerConfig {
@@ -604,6 +670,7 @@ pub async fn execute_subcommand(
                                 default_model: cfg.model.default.clone(),
                                 dashboard: Some(Arc::clone(&dash_state)),
                                 gateway: Some(Arc::clone(&runner)),
+                                profile_factory: Some(prof_factory),
                                 ..Default::default()
                             },
                             factory.clone(),
@@ -767,13 +834,17 @@ pub async fn execute_subcommand(
                 );
             }
             let cron_store: Arc<dyn CronStore> = Arc::new(FileCronStore::new(paths.cron_dir()));
-            let dash_state = Arc::new(DashboardState::new(
-                db,
-                cfg.extensions.budget.clone(),
-                Arc::new(Mutex::new(mem)),
-                paths.skills_dir(),
-                Some(cron_store),
-            ));
+            let dash_state = Arc::new(
+                DashboardState::new(
+                    db,
+                    cfg.extensions.budget.clone(),
+                    Arc::new(Mutex::new(mem)),
+                    paths.skills_dir(),
+                    Some(cron_store),
+                )
+                .with_home_dir(paths.home().to_path_buf())
+                .with_soul_path(paths.soul_md_path()),
+            );
             let api_key = crate::lookup_env_key("API_SERVER_KEY", &env_map);
             let telemetry_sink: Arc<dyn TelemetrySink> =
                 Arc::clone(&dash_state.telemetry) as Arc<dyn TelemetrySink>;
@@ -781,8 +852,17 @@ pub async fn execute_subcommand(
             let factory = crate::agent_factory::production_agent_factory(
                 paths.clone(),
                 "dashboard",
+                Some(Arc::clone(&telemetry_sink)),
+                Some(Arc::clone(&approval_queue)),
+            );
+            let prof_factory = crate::agent_factory::production_profile_agent_factory(
+                paths.clone(),
+                "web_chat",
                 Some(telemetry_sink),
                 Some(approval_queue),
+                None,
+                None,
+                None,
             );
             let srv = ApiServerHandle::start(
                 &bind_addr,
@@ -790,6 +870,7 @@ pub async fn execute_subcommand(
                     api_key,
                     default_model: cfg.model.default.clone(),
                     dashboard: Some(dash_state),
+                    profile_factory: Some(prof_factory),
                     ..Default::default()
                 },
                 factory,
@@ -1960,16 +2041,100 @@ pub async fn execute_subcommand(
             }))
             .unwrap_or_default())
         }
-        Commands::Update { .. } => Ok(serde_json::to_string_pretty(&json!({
-            "current_version": env!("CARGO_PKG_VERSION"),
-            "install_scripts": ["scripts/install.ps1", "scripts/install.sh"],
-        }))
-        .unwrap_or_default()),
+        Commands::Update { args } => {
+            let opts = crate::updater::UpdateOptions::from_cli_args(args);
+            let res = crate::updater::run_self_update(&opts).await?;
+            Ok(serde_json::to_string_pretty(&res).unwrap_or_default())
+        }
         Commands::Uninstall { .. } => Ok(serde_json::to_string_pretty(&json!({
             "uninstall_scripts": ["scripts/uninstall.ps1", "scripts/uninstall.sh"],
             "hermes_home": paths.home(),
         }))
         .unwrap_or_default()),
         Commands::Chat { .. } => Ok(String::new()),
+    }
+}
+
+fn handle_router_cli(
+    args: &[String],
+    paths: &HermesPaths,
+    cfg: &mut HermesConfig,
+) -> Result<String, String> {
+    use hermes_types::config::RouterTierConfig;
+
+    let parts: Vec<&str> = args.iter().map(String::as_str).collect();
+    match parts.as_slice() {
+        [] | ["status"] => Ok(serde_json::to_string_pretty(&json!({
+            "enabled": cfg.extensions.router.enabled,
+            "fast": cfg.extensions.router.fast,
+            "balanced": cfg.extensions.router.balanced,
+            "frontier": cfg.extensions.router.frontier,
+            "escalate_on_error": cfg.extensions.router.escalate_on_error,
+            "frontier_context_chars": cfg.extensions.router.frontier_context_chars,
+        }))
+        .unwrap_or_default()),
+        ["enable"] => {
+            cfg.extensions.router.enabled = true;
+            cfg.save_to_path(&paths.config_path())
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "enabled": true,
+                "config_path": paths.config_path(),
+            }))
+            .unwrap_or_default())
+        }
+        ["disable"] => {
+            cfg.extensions.router.enabled = false;
+            cfg.save_to_path(&paths.config_path())
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "enabled": false,
+                "config_path": paths.config_path(),
+            }))
+            .unwrap_or_default())
+        }
+        ["set-tier", tier, model, rest @ ..] => {
+            let model_trimmed = model.trim();
+            if model_trimmed.is_empty() {
+                return Err(
+                    "Usage: hermes model router set-tier <fast|balanced|frontier> <model>"
+                        .to_string(),
+                );
+            }
+            let provider = rest
+                .windows(2)
+                .find(|w| w[0] == "--provider")
+                .map(|w| w[1].to_string());
+            let tier_cfg = RouterTierConfig {
+                model: model_trimmed.to_string(),
+                provider,
+                max_context_chars: None,
+            };
+            match tier.to_ascii_lowercase().as_str() {
+                "fast" => cfg.extensions.router.fast = Some(tier_cfg),
+                "balanced" => cfg.extensions.router.balanced = Some(tier_cfg),
+                "frontier" => cfg.extensions.router.frontier = Some(tier_cfg),
+                other => {
+                    return Err(format!(
+                        "invalid router tier '{other}': expected fast, balanced, or frontier"
+                    ));
+                }
+            }
+            cfg.save_to_path(&paths.config_path())
+                .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_string_pretty(&json!({
+                "ok": true,
+                "tier": tier.to_ascii_lowercase(),
+                "model": model_trimmed,
+                "enabled": cfg.extensions.router.enabled,
+            }))
+            .unwrap_or_default())
+        }
+        _ => Err(
+            "Usage: hermes model router <status|enable|disable|set-tier <fast|balanced|frontier> <model>>"
+                .to_string(),
+        ),
     }
 }

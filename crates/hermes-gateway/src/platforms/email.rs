@@ -263,6 +263,7 @@ pub fn parse_rfc822_message(raw: &str) -> Option<MessageEvent> {
         message_type: MessageType::Text,
         source,
         metadata,
+        attachments: Vec::new(),
     })
 }
 

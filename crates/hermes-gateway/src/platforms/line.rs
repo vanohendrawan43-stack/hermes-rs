@@ -119,6 +119,7 @@ impl LineAdapter {
                 message_type: MessageType::Text,
                 source,
                 metadata,
+                attachments: Vec::new(),
             });
         }
         out

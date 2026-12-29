@@ -19,6 +19,7 @@ pub enum TelemetryEventKind {
     ToolCall,
     SubagentWave,
     BudgetWarning,
+    RouterDecision,
     ApprovalRequested,
     ApprovalResolved,
 }
@@ -106,6 +107,7 @@ impl TelemetrySink for DashboardTelemetryHub {
             "tool_call" => TelemetryEventKind::ToolCall,
             "subagent_wave" => TelemetryEventKind::SubagentWave,
             "budget_warning" => TelemetryEventKind::BudgetWarning,
+            "router.decision" | "router_decision" => TelemetryEventKind::RouterDecision,
             "approval_requested" => TelemetryEventKind::ApprovalRequested,
             "approval_resolved" => TelemetryEventKind::ApprovalResolved,
             _ => TelemetryEventKind::TurnStart,

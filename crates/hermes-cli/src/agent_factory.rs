@@ -521,14 +521,20 @@ fn maybe_wrap_model_router(
     cfg: &HermesConfig,
     dotenv: &BTreeMap<String, String>,
     budget: Option<Arc<dyn BudgetChecker>>,
+    telemetry: Option<Arc<dyn TelemetrySink>>,
 ) -> Arc<dyn ProviderTransport> {
     if !cfg.extensions.router.enabled {
         return base_transport;
     }
+    let has_openai_base_url = lookup_env_key("OPENAI_BASE_URL", dotenv).is_some();
     let mut router = ModelRouter::new(cfg.extensions.router.clone(), "default");
     if let Some(b) = budget {
         router = router.with_budget(b);
     }
+    if let Some(t) = telemetry {
+        router = router.with_telemetry(t);
+    }
+    let mut configured_count = 0usize;
     for (tier, tier_cfg_opt) in [
         (RouterTier::Fast, cfg.extensions.router.fast.as_ref()),
         (
@@ -540,15 +546,29 @@ fn maybe_wrap_model_router(
             cfg.extensions.router.frontier.as_ref(),
         ),
     ] {
-        if let Some(tc) = tier_cfg_opt {
-            let t = if tc.provider.is_some() {
-                build_transport(cfg, tc.provider.as_deref(), None, dotenv)
+        if let Some(tc) = tier_cfg_opt
+            && !tc.model.trim().is_empty()
+        {
+            // When `OPENAI_BASE_URL` (e.g. 9Router / LiteLLM / Ollama) is active, reuse the
+            // single shared base_transport across all tiers unless a distinct provider succeeds.
+            let t = if let Some(ref prov) = tc.provider
+                && !has_openai_base_url
+            {
+                build_transport(cfg, Some(prov.as_str()), None, dotenv)
                     .unwrap_or_else(|_| Arc::clone(&base_transport))
             } else {
                 Arc::clone(&base_transport)
             };
-            router = router.with_tier(tier, tc.model.clone(), t);
+            router = router.with_tier(tier, tc.model.trim().to_string(), t);
+            configured_count += 1;
         }
+    }
+    if configured_count == 0 {
+        router = router.with_tier(
+            RouterTier::Balanced,
+            cfg.model.default.clone(),
+            Arc::clone(&base_transport),
+        );
     }
     Arc::new(router)
 }
@@ -593,6 +613,7 @@ pub fn build_production_agent_sync(
         &opts.cfg,
         &opts.dotenv,
         budget_guard.clone(),
+        opts.telemetry.clone(),
     );
     let auxiliary: Arc<dyn AuxiliaryLlm> = Arc::new(AuxiliaryClient::new(
         Arc::clone(&base_transport),
@@ -1019,4 +1040,63 @@ pub fn production_agent_factory_full(
         })?;
         Ok(built.agent)
     })
+}
+
+/// Build a profile-aware `ProfileAgentFactory` for `ApiServerHandle` / Web Chat so selecting
+/// `?profile=<name>` loads that profile's isolated `config.yaml`, `SOUL.md`, `memories/`,
+/// `skills/`, and `state.db` while inheriting root `.env` credentials as fallback.
+#[allow(clippy::too_many_arguments)]
+pub fn production_profile_agent_factory(
+    root_paths: HermesPaths,
+    platform: impl Into<String>,
+    telemetry: Option<Arc<dyn TelemetrySink>>,
+    approval_queue: Option<Arc<DashboardApprovalQueue>>,
+    approval_notifier: Option<ApprovalNotifyCallback>,
+    shared_mcp: Option<Arc<McpManager>>,
+    desktop_bridge: Option<Arc<dyn DesktopUiBridge>>,
+) -> hermes_gateway::ProfileAgentFactory {
+    let platform = platform.into();
+    let root = root_paths.root();
+    Arc::new(
+        move |profile: &str, session_id: &str, model_override: Option<&str>| {
+            let trimmed = profile.trim();
+            let prof_paths = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+                HermesPaths::from_home(&root)
+            } else {
+                if !hermes_types::constants::is_valid_profile_id(trimmed) {
+                    return Err(format!("invalid profile name '{trimmed}'"));
+                }
+                HermesPaths::from_home(root.join("profiles").join(trimmed))
+            };
+            let cfg = HermesConfig::load(&prof_paths).map_err(|e| e.to_string())?;
+            // Merge root `.env` first, then overlay profile `.env` so API keys from root work seamlessly.
+            let mut dotenv = merged_env_map(&HermesPaths::from_home(&root));
+            if prof_paths.home() != root.as_path() {
+                for (k, v) in merged_env_map(&prof_paths) {
+                    dotenv.insert(k, v);
+                }
+            }
+            let built = build_production_agent_sync(ProductionAgentOptions {
+                paths: prof_paths,
+                cfg,
+                dotenv,
+                platform: platform.clone(),
+                session_id: Some(session_id.to_string()),
+                model_override: model_override.map(str::to_string),
+                provider_override: None,
+                base_url_override: None,
+                reasoning_override: None,
+                enabled_toolsets: vec!["hermes-cli".to_string()],
+                yolo: false,
+                telemetry: telemetry.clone(),
+                approval_queue: approval_queue.clone(),
+                approval_notifier: approval_notifier.clone(),
+                shared_mcp: shared_mcp.clone(),
+                prompter_override: None,
+                desktop_bridge: desktop_bridge.clone(),
+                skill_filter: None,
+            })?;
+            Ok(built.agent)
+        },
+    )
 }

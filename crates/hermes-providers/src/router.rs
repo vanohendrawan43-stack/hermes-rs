@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use hermes_types::config::RouterConfig;
-use hermes_types::traits::{BudgetChecker, BudgetVerdict};
+use hermes_types::traits::{BudgetChecker, BudgetVerdict, RuntimeTelemetryEvent, TelemetrySink};
 use hermes_types::wire::ApiMode;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -76,13 +76,13 @@ const BALANCED_KEYWORDS: &[&str] = &[
     "analyze",
 ];
 
-/// Classify a `CompletionRequest` into `Fast`, `Balanced`, or `Frontier` based on
+/// Classify a `CompletionRequest` into `(RouterTier, reason)` based on
 /// context size, tool surface, complexity keywords, and prior failure count.
-pub fn classify_complexity(
+pub fn classify_complexity_with_reason(
     request: &CompletionRequest,
     prior_failures: usize,
     cfg: &RouterConfig,
-) -> RouterTier {
+) -> (RouterTier, &'static str) {
     let mut total_chars = 0usize;
     let mut tool_turns = 0usize;
     let mut last_user_lower = String::new();
@@ -103,27 +103,46 @@ pub fn classify_complexity(
     }
 
     // Repeated failures or huge context immediately select Frontier.
-    if prior_failures >= cfg.escalate_after_tool_failures
-        || total_chars >= cfg.frontier_context_chars
-        || FRONTIER_KEYWORDS
-            .iter()
-            .any(|kw| last_user_lower.contains(kw))
+    if prior_failures >= cfg.escalate_after_tool_failures {
+        return (RouterTier::Frontier, "tool_failures");
+    }
+    if total_chars >= cfg.frontier_context_chars {
+        return (RouterTier::Frontier, "context_length");
+    }
+    if FRONTIER_KEYWORDS
+        .iter()
+        .any(|kw| last_user_lower.contains(kw))
     {
-        return RouterTier::Frontier;
+        return (RouterTier::Frontier, "frontier_keyword");
     }
 
-    if prior_failures > 0
-        || tool_turns >= 4
-        || request.tools.len() >= 10
-        || total_chars >= cfg.frontier_context_chars / 3
-        || BALANCED_KEYWORDS
-            .iter()
-            .any(|kw| last_user_lower.contains(kw))
+    if prior_failures > 0 {
+        return (RouterTier::Balanced, "prior_failure");
+    }
+    if tool_turns >= 4 {
+        return (RouterTier::Balanced, "multi_tool_turns");
+    }
+    if total_chars >= cfg.frontier_context_chars / 3 {
+        return (RouterTier::Balanced, "medium_context");
+    }
+    if BALANCED_KEYWORDS
+        .iter()
+        .any(|kw| last_user_lower.contains(kw))
     {
-        return RouterTier::Balanced;
+        return (RouterTier::Balanced, "balanced_keyword");
     }
 
-    RouterTier::Fast
+    (RouterTier::Fast, "lightweight_prompt")
+}
+
+/// Classify a `CompletionRequest` into `Fast`, `Balanced`, or `Frontier` based on
+/// context size, tool surface, complexity keywords, and prior failure count.
+pub fn classify_complexity(
+    request: &CompletionRequest,
+    prior_failures: usize,
+    cfg: &RouterConfig,
+) -> RouterTier {
+    classify_complexity_with_reason(request, prior_failures, cfg).0
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -149,6 +168,7 @@ pub struct ModelRouter {
     profile: String,
     tiers: BTreeMap<RouterTier, TierSlot>,
     budget: Option<Arc<dyn BudgetChecker>>,
+    telemetry: Option<Arc<dyn TelemetrySink>>,
     consecutive_tool_failures: AtomicUsize,
     stats: Mutex<RoutingStats>,
 }
@@ -160,6 +180,7 @@ impl ModelRouter {
             profile: profile.into(),
             tiers: BTreeMap::new(),
             budget: None,
+            telemetry: None,
             consecutive_tool_failures: AtomicUsize::new(0),
             stats: Mutex::new(RoutingStats::default()),
         }
@@ -184,6 +205,23 @@ impl ModelRouter {
     pub fn with_budget(mut self, budget: Arc<dyn BudgetChecker>) -> Self {
         self.budget = Some(budget);
         self
+    }
+
+    pub fn with_telemetry(mut self, sink: Arc<dyn TelemetrySink>) -> Self {
+        self.telemetry = Some(sink);
+        self
+    }
+
+    fn emit_decision(&self, session_id: Option<&str>, tier: RouterTier, model: &str, reason: &str) {
+        if let Some(ref sink) = self.telemetry {
+            sink.emit(RuntimeTelemetryEvent {
+                kind: "router.decision".to_string(),
+                session_id: session_id.map(str::to_string),
+                detail: format!("tier={tier:?} model={model} reason={reason}"),
+                latency_ms: None,
+                cost_usd: None,
+            });
+        }
     }
 
     pub fn record_tool_failure(&self) {
@@ -240,7 +278,8 @@ impl ProviderTransport for ModelRouter {
         cancel: CancellationToken,
     ) -> ProviderResult<TransportStream> {
         let failures = self.consecutive_tool_failures.load(Ordering::SeqCst);
-        let mut desired_tier = classify_complexity(&request, failures, &self.config);
+        let (mut desired_tier, mut reason) =
+            classify_complexity_with_reason(&request, failures, &self.config);
         let mut forced_model: Option<String> = None;
 
         // Consult BudgetChecker if attached.
@@ -257,6 +296,7 @@ impl ProviderTransport for ModelRouter {
                 BudgetVerdict::DowngradeToModel { fallback_model, .. } => {
                     desired_tier = RouterTier::Fast;
                     forced_model = Some(fallback_model);
+                    reason = "budget_downgrade";
                     self.stats.lock().budget_downgrades += 1;
                 }
                 BudgetVerdict::Allow {
@@ -264,6 +304,7 @@ impl ProviderTransport for ModelRouter {
                 } => {
                     if desired_tier != RouterTier::Fast {
                         desired_tier = RouterTier::Fast;
+                        reason = "budget_warning_downgrade";
                         self.stats.lock().budget_downgrades += 1;
                     }
                 }
@@ -281,6 +322,12 @@ impl ProviderTransport for ModelRouter {
             let mut tier_req = request.clone();
             tier_req.model = forced_model.clone().unwrap_or_else(|| slot.model.clone());
             self.record_tier_hit(active_tier, &tier_req.model);
+            self.emit_decision(
+                request.session_id.as_deref(),
+                active_tier,
+                &tier_req.model,
+                reason,
+            );
 
             match slot.transport.stream(tier_req, cancel.clone()).await {
                 Ok(stream) => return Ok(stream),
@@ -302,6 +349,7 @@ impl ProviderTransport for ModelRouter {
                         self.stats.lock().escalations += 1;
                         active_tier = new_tier;
                         slot = new_slot;
+                        reason = "error_escalation";
                         continue;
                     }
                     return Err(err);

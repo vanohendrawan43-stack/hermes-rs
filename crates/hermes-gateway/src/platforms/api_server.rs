@@ -16,9 +16,11 @@ use std::collections::{BTreeMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use hermes_core::agent::AIAgent;
+use base64::Engine as _;
+use hermes_core::agent::{AIAgent, TurnEvent};
 use hermes_core::interrupt::InterruptController;
-use hermes_dashboard::{DashboardState, handle_dashboard_http};
+use hermes_dashboard::{DashboardState, handle_dashboard_http_with_query};
+use hermes_types::wire::{ContentPart, ImageUrl, MessageContent};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -26,15 +28,16 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::GatewayAgentFactory;
 use crate::daemon::GatewayRunner;
 use crate::platforms::{
     HttpRequest, constant_time_eq, read_http_request, write_http_response, write_sse_response,
 };
 use crate::session::Platform;
+use crate::{GatewayAgentFactory, ProfileAgentFactory};
 
 pub const DEFAULT_API_SERVER_PORT: u16 = 8642;
-pub const MAX_API_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_API_BODY_BYTES: usize = 24 * 1024 * 1024;
+pub const MAX_WEB_ATTACHMENT_BYTES: usize = 15 * 1024 * 1024;
 
 struct ApiSession {
     session_id: String,
@@ -62,6 +65,7 @@ pub struct ApiServerConfig {
     pub served_profiles: HashSet<String>,
     pub dashboard: Option<Arc<DashboardState>>,
     pub gateway: Option<Arc<GatewayRunner>>,
+    pub profile_factory: Option<ProfileAgentFactory>,
 }
 
 impl Default for ApiServerConfig {
@@ -74,6 +78,7 @@ impl Default for ApiServerConfig {
             served_profiles: profiles,
             dashboard: None,
             gateway: None,
+            profile_factory: None,
         }
     }
 }
@@ -103,19 +108,38 @@ impl ApiServerState {
         session_key: Option<&str>,
         model: Option<&str>,
     ) -> Result<SessionHandles, String> {
-        if let Some(existing) = self.sessions.lock().get(session_id) {
+        self.get_or_create_profile_session("default", session_id, session_key, model)
+    }
+
+    fn get_or_create_profile_session(
+        &self,
+        profile: &str,
+        session_id: &str,
+        session_key: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<SessionHandles, String> {
+        let cache_key = if profile.is_empty() || profile == "default" {
+            session_id.to_string()
+        } else {
+            format!("{profile}::{session_id}")
+        };
+        if let Some(existing) = self.sessions.lock().get(&cache_key) {
             return Ok((
                 Arc::clone(&existing.agent),
                 Arc::clone(&existing.interrupts),
                 existing.model.clone(),
             ));
         }
-        let agent = (self.factory)(session_id, model)?;
+        let agent = if let Some(ref pf) = self.config.profile_factory {
+            pf(profile, session_id, model)?
+        } else {
+            (self.factory)(session_id, model)?
+        };
         let actual_model = agent.config.model.clone();
         let interrupts = Arc::clone(&agent.interrupts);
         let agent_arc = Arc::new(AsyncMutex::new(agent));
         self.sessions.lock().insert(
-            session_id.to_string(),
+            cache_key,
             ApiSession {
                 session_id: session_id.to_string(),
                 session_key: session_key.map(str::to_string),
@@ -259,7 +283,8 @@ async fn handle_api_request(
     if req.method == "GET"
         && (path == "/dashboard" || path == "/dashboard/")
         && let Some(ref dash) = state.config.dashboard
-        && let Some(resp) = handle_dashboard_http(dash, &req.method, &path, &req.body).await
+        && let Some(resp) =
+            handle_dashboard_http_with_query(dash, &req.method, &path, &req.query, &req.body).await
     {
         let _ = write_http_response(stream, resp.status, resp.content_type, &[], &resp.body).await;
         return;
@@ -332,7 +357,7 @@ async fn handle_api_request(
     }
 
     // Bearer authentication check when `api_key` is configured.
-    // Also accepts `?token=<api_key>` on GET `/api/dashboard/events` for browser EventSource.
+    // Also accepts `?token=<api_key>` on `/api/dashboard/*` for EventSource and dashboard clients.
     if let Some(expected_key) = state.config.api_key.as_deref()
         && !expected_key.is_empty()
     {
@@ -341,7 +366,7 @@ async fn handle_api_request(
             .and_then(|h| h.strip_prefix("Bearer "))
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let query_tok = if req.method == "GET" && path == "/api/dashboard/events" {
+        let query_tok = if path.starts_with("/api/dashboard/") {
             req.query
                 .get("token")
                 .map(String::as_str)
@@ -428,14 +453,77 @@ async fn handle_api_request(
             }
             return;
         }
-        if let Some(resp) = handle_dashboard_http(dash, &req.method, &path, &req.body).await {
-            // Hot-reload live gateway sessions when MEMORY.md/USER.md/SOUL.md or SKILL.md changes (Wave 3 Bug #9).
+        // Live Web Chat SSE streaming (`POST /api/dashboard/chat`) & cancel (`POST /api/dashboard/chat/stop`).
+        if req.method == "POST" && path == "/api/dashboard/chat/stop" {
+            let val = serde_json::from_slice::<Value>(&req.body).unwrap_or_else(|_| json!({}));
+            let sid = val.get("session_id").and_then(Value::as_str).unwrap_or("");
+            let prof = val
+                .get("profile")
+                .and_then(Value::as_str)
+                .or_else(|| req.query.get("profile").map(String::as_str))
+                .unwrap_or("default");
+            let cache_key = if prof.is_empty() || prof == "default" {
+                sid.to_string()
+            } else {
+                format!("{prof}::{sid}")
+            };
+            let intr_opt = {
+                let sessions = state.sessions.lock();
+                sessions
+                    .get(&cache_key)
+                    .or_else(|| sessions.get(sid))
+                    .map(|s| Arc::clone(&s.interrupts))
+            };
+            if let Some(intr) = intr_opt {
+                intr.interrupt(Some("dashboard:stop"), false).await;
+                let resp =
+                    json!({ "stopped": true, "session_id": sid, "profile": prof }).to_string();
+                let _ = write_http_response(stream, 200, "application/json", &[], resp.as_bytes())
+                    .await;
+            } else {
+                let resp =
+                    json!({ "stopped": false, "session_id": sid, "error": "session not active" })
+                        .to_string();
+                let _ = write_http_response(stream, 200, "application/json", &[], resp.as_bytes())
+                    .await;
+            }
+            return;
+        }
+        if req.method == "POST" && path == "/api/dashboard/chat" {
+            handle_dashboard_chat_sse(stream, state, dash, req).await;
+            return;
+        }
+        if let Some(resp) =
+            handle_dashboard_http_with_query(dash, &req.method, &path, &req.query, &req.body).await
+        {
+            // Hot-reload live gateway & web-chat sessions when MEMORY.md/USER.md/SOUL.md, SKILL.md, or router config changes.
             if req.method == "PUT"
                 && resp.status == 200
-                && (path == "/api/dashboard/memory" || path == "/api/dashboard/skills")
-                && let Some(ref gw) = state.config.gateway
+                && (path == "/api/dashboard/memory"
+                    || path == "/api/dashboard/skills"
+                    || path == "/api/dashboard/router")
             {
-                gw.inbound.invalidate_sessions().await;
+                state.sessions.lock().clear();
+                if let Some(ref gw) = state.config.gateway {
+                    gw.inbound.invalidate_sessions().await;
+                }
+            }
+            if req.method == "DELETE"
+                && resp.status == 200
+                && let Some(sid) = path.strip_prefix("/api/dashboard/sessions/")
+            {
+                let prof = req
+                    .query
+                    .get("profile")
+                    .map(String::as_str)
+                    .unwrap_or("default");
+                let cache_key = if prof.is_empty() || prof == "default" {
+                    sid.to_string()
+                } else {
+                    format!("{prof}::{sid}")
+                };
+                state.sessions.lock().remove(&cache_key);
+                state.sessions.lock().remove(sid);
             }
             let _ =
                 write_http_response(stream, resp.status, resp.content_type, &[], &resp.body).await;
@@ -944,5 +1032,336 @@ async fn handle_api_request(
             )
             .await;
         }
+    }
+}
+
+fn sanitize_attachment_name(raw: &str) -> String {
+    let base = std::path::Path::new(raw)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("attachment.bin");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim_matches('.');
+    if trimmed.is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// Stream live `TurnEvent`s from `AIAgent::run_conversation_content` over SSE (`text/event-stream`)
+/// for `POST /api/dashboard/chat`.
+async fn handle_dashboard_chat_sse(
+    stream: &mut tokio::net::TcpStream,
+    state: &ApiServerState,
+    dash: &DashboardState,
+    req: &HttpRequest,
+) {
+    use tokio::io::AsyncWriteExt;
+
+    let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+        let _ = write_http_response(
+            stream,
+            400,
+            "application/json",
+            &[],
+            br#"{"error":"invalid JSON"}"#,
+        )
+        .await;
+        return;
+    };
+
+    let profile = body
+        .get("profile")
+        .and_then(Value::as_str)
+        .or_else(|| req.query.get("profile").map(String::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default")
+        .to_string();
+
+    let (prof_name, prof_dir) = match dash.resolve_profile_dir(Some(&profile)) {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = json!({ "error": e }).to_string();
+            let _ = write_http_response(stream, 400, "application/json", &[], msg.as_bytes()).await;
+            return;
+        }
+    };
+
+    let sid = body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("web_{}", &Uuid::new_v4().simple().to_string()[..12]));
+    let model = body.get("model").and_then(Value::as_str);
+    let mut text_prompt = body
+        .get("message")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+
+    let mut image_parts: Vec<ContentPart> = Vec::new();
+    let mut attachment_notes: Vec<String> = Vec::new();
+
+    if let Some(atts) = body.get("attachments").and_then(Value::as_array) {
+        let save_dir = prof_dir.join("attachments").join("web");
+        if !atts.is_empty() {
+            let _ = std::fs::create_dir_all(&save_dir);
+        }
+        for att in atts {
+            let raw_name = att
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("attachment.bin");
+            let mime = att
+                .get("mime")
+                .and_then(Value::as_str)
+                .unwrap_or("application/octet-stream");
+            let raw_b64 = att.get("data_base64").and_then(Value::as_str).unwrap_or("");
+            // Strip optional `data:<mime>;base64,` prefix if sent by browser FileReader.
+            let b64_clean = raw_b64
+                .split_once("base64,")
+                .map(|(_, rest)| rest)
+                .unwrap_or(raw_b64)
+                .trim();
+            if b64_clean.is_empty() {
+                continue;
+            }
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64_clean) else {
+                let _ = write_http_response(
+                    stream,
+                    400,
+                    "application/json",
+                    &[],
+                    br#"{"error":"invalid base64 attachment"}"#,
+                )
+                .await;
+                return;
+            };
+            if bytes.len() > MAX_WEB_ATTACHMENT_BYTES {
+                let _ = write_http_response(
+                    stream,
+                    413,
+                    "application/json",
+                    &[],
+                    br#"{"error":"attachment exceeds 15 MiB limit"}"#,
+                )
+                .await;
+                return;
+            }
+            let safe_name = format!(
+                "{}_{}",
+                &Uuid::new_v4().simple().to_string()[..8],
+                sanitize_attachment_name(raw_name)
+            );
+            let local_path = save_dir.join(&safe_name);
+            if let Err(e) = std::fs::write(&local_path, &bytes) {
+                let msg = json!({ "error": format!("failed to save attachment: {e}") }).to_string();
+                let _ =
+                    write_http_response(stream, 500, "application/json", &[], msg.as_bytes()).await;
+                return;
+            }
+            if mime.to_ascii_lowercase().starts_with("image/") {
+                image_parts.push(ContentPart::ImageUrl {
+                    image_url: ImageUrl {
+                        url: format!("data:{mime};base64,{b64_clean}"),
+                        detail: Some("auto".to_string()),
+                    },
+                });
+                attachment_notes.push(format!(
+                    "[Attached Image: name={raw_name}, mime={mime}, size={} bytes, local_path={}]",
+                    bytes.len(),
+                    local_path.display()
+                ));
+            } else {
+                attachment_notes.push(format!(
+                    "[Attached File: name={raw_name}, mime={mime}, size={} bytes, local_path={}]",
+                    bytes.len(),
+                    local_path.display()
+                ));
+            }
+        }
+    }
+
+    if !attachment_notes.is_empty() {
+        let notes = attachment_notes.join("\n");
+        if text_prompt.trim().is_empty() {
+            text_prompt = notes;
+        } else {
+            text_prompt = format!("{text_prompt}\n\n{notes}");
+        }
+    }
+
+    if text_prompt.trim().is_empty() && image_parts.is_empty() {
+        let _ = write_http_response(
+            stream,
+            400,
+            "application/json",
+            &[],
+            br#"{"error":"message or attachment is required"}"#,
+        )
+        .await;
+        return;
+    }
+
+    let user_content = if image_parts.is_empty() {
+        MessageContent::Text(text_prompt)
+    } else {
+        let mut parts = Vec::with_capacity(image_parts.len() + 1);
+        parts.push(ContentPart::Text { text: text_prompt });
+        parts.extend(image_parts);
+        MessageContent::Parts(parts)
+    };
+
+    let (agent_arc, _, actual_model) = match state
+        .get_or_create_profile_session(&prof_name, &sid, None, model)
+    {
+        Ok(v) => v,
+        Err(e) => {
+            let msg = json!({ "error": e }).to_string();
+            let _ = write_http_response(stream, 500, "application/json", &[], msg.as_bytes()).await;
+            return;
+        }
+    };
+
+    // Write SSE response headers.
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n\r\n";
+    if stream.write_all(head.as_bytes()).await.is_err() {
+        return;
+    }
+    let init_evt = format!(
+        "event: session\ndata: {}\n\n",
+        json!({ "session_id": sid, "profile": prof_name, "model": actual_model })
+    );
+    if stream.write_all(init_evt.as_bytes()).await.is_err() {
+        return;
+    }
+    let _ = stream.flush().await;
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<TurnEvent>();
+    let sid_task = sid.clone();
+    let agent_task = tokio::spawn(async move {
+        let mut agent = agent_arc.lock().await;
+        agent.set_turn_events(Some(tx.clone()));
+        let res = agent.run_conversation_content(user_content).await;
+        agent.set_turn_events(None);
+        if let Err(ref e) = res {
+            let _ = tx.send(TurnEvent::TurnError(
+                hermes_types::redaction::sanitize_error_text(&e.to_string()),
+            ));
+        }
+        (sid_task, res)
+    });
+
+    let mut emitted_text_delta = false;
+    let mut emitted_terminal = false;
+    while let Some(ev) = rx.recv().await {
+        let frame = match ev {
+            TurnEvent::ThinkingDelta(delta) => {
+                format!("event: thinking\ndata: {}\n\n", json!({ "delta": delta }))
+            }
+            TurnEvent::TextDelta(delta) => {
+                emitted_text_delta = true;
+                format!("event: delta\ndata: {}\n\n", json!({ "delta": delta }))
+            }
+            TurnEvent::ToolStarted {
+                call_id,
+                name,
+                args_preview,
+            } => format!(
+                "event: tool_start\ndata: {}\n\n",
+                json!({ "call_id": call_id, "name": name, "args_preview": args_preview })
+            ),
+            TurnEvent::ToolFinished {
+                call_id,
+                name,
+                ok,
+                latency_ms,
+            } => format!(
+                "event: tool_end\ndata: {}\n\n",
+                json!({ "call_id": call_id, "name": name, "ok": ok, "latency_ms": latency_ms })
+            ),
+            TurnEvent::SubagentUpdate { id, role, status } => format!(
+                "event: subagent\ndata: {}\n\n",
+                json!({ "id": id, "role": role, "status": status })
+            ),
+            TurnEvent::TurnFinished {
+                final_text,
+                tokens,
+                cost_usd,
+            } => {
+                emitted_terminal = true;
+                let mut combined = String::new();
+                if !emitted_text_delta && !final_text.is_empty() {
+                    combined.push_str(&format!(
+                        "event: delta\ndata: {}\n\n",
+                        json!({ "delta": final_text })
+                    ));
+                }
+                combined.push_str(&format!(
+                    "event: done\ndata: {}\n\n",
+                    json!({
+                        "session_id": sid,
+                        "profile": prof_name,
+                        "final_text": final_text,
+                        "tokens": tokens,
+                        "cost_usd": cost_usd,
+                    })
+                ));
+                combined
+            }
+            TurnEvent::TurnError(err) => {
+                emitted_terminal = true;
+                format!("event: error\ndata: {}\n\n", json!({ "error": err }))
+            }
+        };
+        if stream.write_all(frame.as_bytes()).await.is_err() {
+            break;
+        }
+        let _ = stream.flush().await;
+    }
+
+    if let Ok((_, res)) = agent_task.await
+        && !emitted_terminal
+    {
+        let fallback_frame = match res {
+            Ok(out) => {
+                let mut s = String::new();
+                if !emitted_text_delta && !out.final_text.is_empty() {
+                    s.push_str(&format!(
+                        "event: delta\ndata: {}\n\n",
+                        json!({ "delta": out.final_text })
+                    ));
+                }
+                s.push_str(&format!(
+                    "event: done\ndata: {}\n\n",
+                    json!({
+                        "session_id": sid,
+                        "profile": prof_name,
+                        "final_text": out.final_text,
+                        "tokens": out.usage.total_tokens(),
+                    })
+                ));
+                s
+            }
+            Err(e) => format!(
+                "event: error\ndata: {}\n\n",
+                json!({ "error": hermes_types::redaction::sanitize_error_text(&e.to_string()) })
+            ),
+        };
+        let _ = stream.write_all(fallback_frame.as_bytes()).await;
+        let _ = stream.flush().await;
     }
 }
