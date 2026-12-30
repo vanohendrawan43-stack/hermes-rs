@@ -448,7 +448,8 @@ pub async fn execute_subcommand(
                             Some(cron_store),
                         )
                         .with_home_dir(paths.home().to_path_buf())
-                        .with_soul_path(paths.soul_md_path()),
+                        .with_soul_path(paths.soul_md_path())
+                        .with_mcp_tester(Arc::new(crate::agent_factory::LiveMcpConnectionTester)),
                     );
                     let telemetry_sink: Arc<dyn TelemetrySink> =
                         Arc::clone(&dash_state.telemetry) as Arc<dyn TelemetrySink>;
@@ -843,7 +844,8 @@ pub async fn execute_subcommand(
                     Some(cron_store),
                 )
                 .with_home_dir(paths.home().to_path_buf())
-                .with_soul_path(paths.soul_md_path()),
+                .with_soul_path(paths.soul_md_path())
+                .with_mcp_tester(Arc::new(crate::agent_factory::LiveMcpConnectionTester)),
             );
             let api_key = crate::lookup_env_key("API_SERVER_KEY", &env_map);
             let telemetry_sink: Arc<dyn TelemetrySink> =

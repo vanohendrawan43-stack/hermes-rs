@@ -124,6 +124,28 @@ impl InteractivePrompter for DashboardApprovalPrompter {
     }
 }
 
+/// Live MCP connection tester wired into `DashboardState` (`POST /api/dashboard/mcp/test`, Wave 8).
+pub struct LiveMcpConnectionTester;
+
+#[async_trait]
+impl hermes_dashboard::pro::McpConnectionTester for LiveMcpConnectionTester {
+    async fn test_server(
+        &self,
+        name: &str,
+        cfg: &hermes_types::config::McpServerConfig,
+    ) -> Result<Vec<String>, String> {
+        let mgr = McpManager::new();
+        mgr.add_server(name.to_string(), cfg.clone());
+        let res = mgr.connect_server(name).await;
+        let out = match res {
+            Ok(handle) => Ok(handle.tools().into_iter().map(|t| t.name).collect()),
+            Err(e) => Err(e.to_string()),
+        };
+        mgr.shutdown_all().await;
+        out
+    }
+}
+
 /// Connect all enabled `cfg.mcp_servers` into a shared `Arc<McpManager>` for long-running
 /// daemons (`hermes gateway run`, `dashboard`, `desktop`, `acp`, Wave 3 Bug #3).
 pub async fn connect_shared_mcp(cfg: &HermesConfig) -> Arc<McpManager> {

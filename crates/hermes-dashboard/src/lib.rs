@@ -2,13 +2,15 @@
 //! observatory, multi-profile management, session APIs, and visual control APIs for `hermes-rs`.
 
 pub mod approvals;
+pub mod pro;
 pub mod telemetry;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Instant;
 
-use hermes_memory::budget::{BudgetGuard, ensure_budget_ledger_schema};
+use hermes_memory::budget::{BudgetGuard, daily_series_last_n_days, ensure_budget_ledger_schema};
 use hermes_memory::files::{MemoryOp, MemoryStore, MemoryTarget, scan_memory_content};
 use hermes_memory::fs_utils::atomic_write_text;
 use hermes_memory::skills::{SkillSearchRoot, SkillTier, discover_skills};
@@ -32,6 +34,7 @@ pub const DASHBOARD_HTML: &str = include_str!("../assets/index.html");
 pub struct DashboardHttpResponse {
     pub status: u16,
     pub content_type: &'static str,
+    pub extra_headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
@@ -40,6 +43,7 @@ impl DashboardHttpResponse {
         Self {
             status,
             content_type: "application/json",
+            extra_headers: Vec::new(),
             body: value.to_string().into_bytes(),
         }
     }
@@ -48,6 +52,7 @@ impl DashboardHttpResponse {
         Self {
             status: 200,
             content_type: "text/html; charset=utf-8",
+            extra_headers: Vec::new(),
             body: html.as_bytes().to_vec(),
         }
     }
@@ -62,6 +67,8 @@ pub struct DashboardState {
     pub soul_path: PathBuf,
     pub home_dir: PathBuf,
     pub cron_store: Option<Arc<dyn CronStore>>,
+    pub mcp_tester: Option<Arc<dyn pro::McpConnectionTester>>,
+    pub started_at: Instant,
     pub telemetry: Arc<DashboardTelemetryHub>,
     pub approvals: Arc<DashboardApprovalQueue>,
 }
@@ -90,6 +97,8 @@ impl DashboardState {
             soul_path,
             home_dir,
             cron_store,
+            mcp_tester: None,
+            started_at: Instant::now(),
             telemetry,
             approvals,
         }
@@ -103,6 +112,11 @@ impl DashboardState {
     pub fn with_home_dir(mut self, path: PathBuf) -> Self {
         self.soul_path = path.join("SOUL.md");
         self.home_dir = path;
+        self
+    }
+
+    pub fn with_mcp_tester(mut self, tester: Arc<dyn pro::McpConnectionTester>) -> Self {
+        self.mcp_tester = Some(tester);
         self
     }
 
@@ -250,9 +264,11 @@ impl DashboardState {
         });
 
         let (by_model, by_session) = breakdown.unwrap_or_default();
+        let daily_series = daily_series_last_n_days(&db, profile, 14);
         json!({
             "profile": profile,
             "snapshot": snap,
+            "daily_series": daily_series,
             "by_model": by_model,
             "by_session": by_session,
         })
@@ -1023,6 +1039,19 @@ pub async fn handle_dashboard_http_with_query(
                 )),
             }
         }
+        ("GET", "/api/dashboard/mcp") => Some(pro::handle_mcp_get(state, profile_param)),
+        ("PUT", "/api/dashboard/mcp") => Some(pro::handle_mcp_put(state, profile_param, body)),
+        ("DELETE", "/api/dashboard/mcp") => {
+            Some(pro::handle_mcp_delete(state, profile_param, query, body))
+        }
+        ("POST", "/api/dashboard/mcp/test") => {
+            Some(pro::handle_mcp_test(state, profile_param, body).await)
+        }
+        ("GET", "/api/dashboard/settings") => Some(pro::handle_settings_get(state, profile_param)),
+        ("PUT", "/api/dashboard/settings") => {
+            Some(pro::handle_settings_put(state, profile_param, body))
+        }
+        ("GET", "/api/dashboard/backup") => Some(pro::handle_backup_get(state, profile_param)),
         ("GET", "/api/dashboard/approvals") => Some(DashboardHttpResponse::json(
             200,
             &json!({

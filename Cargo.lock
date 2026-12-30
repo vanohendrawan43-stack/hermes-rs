@@ -1682,13 +1682,16 @@ dependencies = [
 name = "hermes-dashboard"
 version = "1.0.6"
 dependencies = [
+ "async-trait",
  "chrono",
+ "flate2",
  "hermes-memory",
  "hermes-types",
  "parking_lot",
  "rusqlite",
  "serde",
  "serde_json",
+ "tar",
  "tokio",
  "uuid",
 ]

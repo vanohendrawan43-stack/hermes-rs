@@ -493,15 +493,63 @@ async fn handle_api_request(
             handle_dashboard_chat_sse(stream, state, dash, req).await;
             return;
         }
+        if req.method == "GET" && path == "/api/dashboard/system" {
+            let prof_param = req.query.get("profile").map(String::as_str);
+            let (prof_name, prof_dir) = dash
+                .resolve_profile_dir(prof_param)
+                .unwrap_or_else(|_| ("default".to_string(), dash.home_dir.clone()));
+            let paths = hermes_types::paths::HermesPaths::from_home(&prof_dir);
+            let cfg = hermes_types::config::HermesConfig::load(&paths).unwrap_or_default();
+            let active_adapters: Vec<Value> = state
+                .config
+                .gateway
+                .as_ref()
+                .map(|gw| {
+                    gw.active_adapters()
+                        .into_iter()
+                        .map(|(prof, adp)| {
+                            json!({
+                                "platform": adp.platform().as_str(),
+                                "profile": prof,
+                                "status": "online",
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let cron_jobs_count = if let Some(ref cs) = dash.cron_store {
+                cs.list_jobs().await.map(|v| v.len()).unwrap_or(0)
+            } else {
+                0
+            };
+            let payload = json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "profile": prof_name,
+                "uptime_secs": dash.started_at.elapsed().as_secs(),
+                "active_adapters": active_adapters,
+                "mcp_configured_count": cfg.mcp_servers.len(),
+                "profiles_count": dash.list_profiles().len(),
+                "cron_jobs_count": cron_jobs_count,
+                "memory_rss_mb": hermes_dashboard::pro::read_process_rss_mb(),
+                "router_enabled": cfg.extensions.router.enabled,
+            })
+            .to_string();
+            let _ =
+                write_http_response(stream, 200, "application/json", &[], payload.as_bytes()).await;
+            return;
+        }
         if let Some(resp) =
             handle_dashboard_http_with_query(dash, &req.method, &path, &req.query, &req.body).await
         {
-            // Hot-reload live gateway & web-chat sessions when MEMORY.md/USER.md/SOUL.md, SKILL.md, or router config changes.
-            if req.method == "PUT"
+            // Hot-reload live gateway & web-chat sessions when MEMORY.md/USER.md/SOUL.md, SKILL.md,
+            // router, MCP servers, or settings/.env change.
+            if (req.method == "PUT" || req.method == "DELETE")
                 && resp.status == 200
                 && (path == "/api/dashboard/memory"
                     || path == "/api/dashboard/skills"
-                    || path == "/api/dashboard/router")
+                    || path == "/api/dashboard/router"
+                    || path == "/api/dashboard/mcp"
+                    || path == "/api/dashboard/settings")
             {
                 state.sessions.lock().clear();
                 if let Some(ref gw) = state.config.gateway {
@@ -525,8 +573,19 @@ async fn handle_api_request(
                 state.sessions.lock().remove(&cache_key);
                 state.sessions.lock().remove(sid);
             }
-            let _ =
-                write_http_response(stream, resp.status, resp.content_type, &[], &resp.body).await;
+            let extra_hdr_refs: Vec<(&str, &str)> = resp
+                .extra_headers
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let _ = write_http_response(
+                stream,
+                resp.status,
+                resp.content_type,
+                &extra_hdr_refs,
+                &resp.body,
+            )
+            .await;
             return;
         }
     }

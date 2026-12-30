@@ -144,6 +144,112 @@ pub struct BudgetLedgerEntry {
     pub cost_usd: f64,
 }
 
+/// Daily aggregated spend & token bucket for the Dashboard SVG chart (Wave 8).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DailyBudgetPoint {
+    pub date: String,
+    pub calls: i64,
+    pub input_tokens: i64,
+    pub output_tokens: i64,
+    pub cost_usd: f64,
+}
+
+/// Aggregate daily calls, tokens, and USD spend for the last `days` calendar days (UTC),
+/// always returning `days` sorted buckets (`YYYY-MM-DD`) zero-filled for idle days.
+pub fn daily_series_last_n_days(
+    db: &SessionDb,
+    profile: &str,
+    days: usize,
+) -> Vec<DailyBudgetPoint> {
+    let n = days.clamp(1, 90);
+    let today = chrono::Utc::now().date_naive();
+    let start_date = today - chrono::Duration::days((n - 1) as i64);
+    let mut buckets: BTreeMap<String, DailyBudgetPoint> = BTreeMap::new();
+    for i in 0..n {
+        let d = start_date + chrono::Duration::days(i as i64);
+        let key = d.format("%Y-%m-%d").to_string();
+        buckets.insert(
+            key.clone(),
+            DailyBudgetPoint {
+                date: key,
+                calls: 0,
+                input_tokens: 0,
+                output_tokens: 0,
+                cost_usd: 0.0,
+            },
+        );
+    }
+
+    let cutoff_ts = start_date
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| dt.and_utc().timestamp() as f64)
+        .unwrap_or(0.0);
+
+    let _ = ensure_budget_ledger_schema(db);
+    let _ = db.with_read(|conn| {
+        let sql = if profile.is_empty() || profile == "default" {
+            "SELECT strftime('%Y-%m-%d', timestamp, 'unixepoch') AS day,
+                    COUNT(*),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cost_usd), 0.0)
+             FROM ext_budget_ledger
+             WHERE timestamp >= ?1
+             GROUP BY day"
+        } else {
+            "SELECT strftime('%Y-%m-%d', timestamp, 'unixepoch') AS day,
+                    COUNT(*),
+                    COALESCE(SUM(input_tokens), 0),
+                    COALESCE(SUM(output_tokens), 0),
+                    COALESCE(SUM(cost_usd), 0.0)
+             FROM ext_budget_ledger
+             WHERE timestamp >= ?1 AND profile = ?2
+             GROUP BY day"
+        };
+        let mut stmt = conn.prepare(sql)?;
+        let mut collect_row = |day: Option<String>, calls: i64, inp: i64, out: i64, cost: f64| {
+            if let Some(d) = day
+                && let Some(bucket) = buckets.get_mut(&d)
+            {
+                bucket.calls = calls;
+                bucket.input_tokens = inp;
+                bucket.output_tokens = out;
+                bucket.cost_usd = cost;
+            }
+        };
+        if profile.is_empty() || profile == "default" {
+            let rows = stmt.query_map(params![cutoff_ts], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, f64>(4)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                collect_row(row.0, row.1, row.2, row.3, row.4);
+            }
+        } else {
+            let rows = stmt.query_map(params![cutoff_ts, profile], |r| {
+                Ok((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)?,
+                    r.get::<_, f64>(4)?,
+                ))
+            })?;
+            for row in rows.flatten() {
+                collect_row(row.0, row.1, row.2, row.3, row.4);
+            }
+        }
+        Ok(())
+    });
+
+    buckets.into_values().collect()
+}
+
 fn now_epoch_secs() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
