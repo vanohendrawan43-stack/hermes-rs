@@ -4,6 +4,7 @@
 pub mod approvals;
 pub mod pro;
 pub mod telemetry;
+pub mod workspace;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -66,6 +67,7 @@ pub struct DashboardState {
     pub skills_dir: PathBuf,
     pub soul_path: PathBuf,
     pub home_dir: PathBuf,
+    pub workspace_dir: PathBuf,
     pub cron_store: Option<Arc<dyn CronStore>>,
     pub mcp_tester: Option<Arc<dyn pro::McpConnectionTester>>,
     pub started_at: Instant,
@@ -89,6 +91,7 @@ impl DashboardState {
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
         let soul_path = home_dir.join("SOUL.md");
+        let workspace_dir = home_dir.clone();
         Self {
             db,
             budget_config,
@@ -96,6 +99,7 @@ impl DashboardState {
             skills_dir,
             soul_path,
             home_dir,
+            workspace_dir,
             cron_store,
             mcp_tester: None,
             started_at: Instant::now(),
@@ -111,7 +115,15 @@ impl DashboardState {
 
     pub fn with_home_dir(mut self, path: PathBuf) -> Self {
         self.soul_path = path.join("SOUL.md");
+        if self.workspace_dir == self.home_dir {
+            self.workspace_dir = path.clone();
+        }
         self.home_dir = path;
+        self
+    }
+
+    pub fn with_workspace_dir(mut self, path: PathBuf) -> Self {
+        self.workspace_dir = path;
         self
     }
 
@@ -1052,6 +1064,30 @@ pub async fn handle_dashboard_http_with_query(
             Some(pro::handle_settings_put(state, profile_param, body))
         }
         ("GET", "/api/dashboard/backup") => Some(pro::handle_backup_get(state, profile_param)),
+        ("GET", "/api/dashboard/kanban") => {
+            Some(workspace::handle_kanban_get(state, profile_param))
+        }
+        ("POST", "/api/dashboard/kanban") => {
+            Some(workspace::handle_kanban_post(state, profile_param, body))
+        }
+        ("PUT", "/api/dashboard/kanban") => {
+            Some(workspace::handle_kanban_put(state, profile_param, body))
+        }
+        ("POST", "/api/dashboard/kanban/comment") => {
+            Some(workspace::handle_kanban_comment(state, profile_param, body))
+        }
+        ("DELETE", "/api/dashboard/kanban") => Some(workspace::handle_kanban_delete(
+            state,
+            profile_param,
+            query,
+            body,
+        )),
+        ("GET", "/api/dashboard/files") => Some(workspace::handle_files_list(state, query)),
+        ("GET", "/api/dashboard/files/read") => Some(workspace::handle_files_read(state, query)),
+        ("PUT", "/api/dashboard/files/write") => Some(workspace::handle_files_write(state, body)),
+        ("GET", "/api/dashboard/files/download") => {
+            Some(workspace::handle_files_download(state, query))
+        }
         ("GET", "/api/dashboard/approvals") => Some(DashboardHttpResponse::json(
             200,
             &json!({

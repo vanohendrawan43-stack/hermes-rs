@@ -439,6 +439,10 @@ pub async fn execute_subcommand(
                     }
                     let cron_store: Arc<dyn CronStore> =
                         Arc::new(FileCronStore::new(paths.cron_dir()));
+                    let workspace_dir = crate::lookup_env_key("HERMES_WORKSPACE_DIR", &env_map)
+                        .map(PathBuf::from)
+                        .or_else(|| cfg.terminal.cwd.as_deref().map(PathBuf::from))
+                        .unwrap_or_else(|| paths.home().to_path_buf());
                     let dash_state = Arc::new(
                         DashboardState::new(
                             db,
@@ -448,6 +452,7 @@ pub async fn execute_subcommand(
                             Some(cron_store),
                         )
                         .with_home_dir(paths.home().to_path_buf())
+                        .with_workspace_dir(workspace_dir)
                         .with_soul_path(paths.soul_md_path())
                         .with_mcp_tester(Arc::new(crate::agent_factory::LiveMcpConnectionTester)),
                     );
@@ -835,6 +840,10 @@ pub async fn execute_subcommand(
                 );
             }
             let cron_store: Arc<dyn CronStore> = Arc::new(FileCronStore::new(paths.cron_dir()));
+            let workspace_dir = crate::lookup_env_key("HERMES_WORKSPACE_DIR", &env_map)
+                .map(PathBuf::from)
+                .or_else(|| cfg.terminal.cwd.as_deref().map(PathBuf::from))
+                .unwrap_or_else(|| paths.home().to_path_buf());
             let dash_state = Arc::new(
                 DashboardState::new(
                     db,
@@ -844,6 +853,7 @@ pub async fn execute_subcommand(
                     Some(cron_store),
                 )
                 .with_home_dir(paths.home().to_path_buf())
+                .with_workspace_dir(workspace_dir)
                 .with_soul_path(paths.soul_md_path())
                 .with_mcp_tester(Arc::new(crate::agent_factory::LiveMcpConnectionTester)),
             );

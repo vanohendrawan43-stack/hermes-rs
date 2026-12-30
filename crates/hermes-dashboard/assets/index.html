@@ -510,13 +510,56 @@
   .toast.ok { border-left: 4px solid var(--accent); }
   .toast.err { border-left: 4px solid var(--danger); color: var(--danger); }
 
+  /* Kanban Board */
+  .kanban-board { display: grid; grid-template-columns: repeat(5, minmax(235px, 1fr)); gap: 12px; overflow-x: auto; padding-bottom: 10px; align-items: start; }
+  .kb-col {
+    background: var(--glass); backdrop-filter: blur(18px); border: 1px solid var(--border);
+    border-radius: 15px; padding: 12px; min-height: 360px; display: flex; flex-direction: column; gap: 9px;
+    transition: border-color 0.15s ease, background 0.15s ease;
+  }
+  .kb-col.drag-over { border-color: var(--accent); background: var(--accent-soft); }
+  .kb-col-hdr { display: flex; justify-content: space-between; align-items: center; padding: 2px 4px 6px 4px; border-bottom: 1px solid var(--border); }
+  .kb-col-title { font-size: 13px; font-weight: 650; letter-spacing: -0.01em; }
+  .kb-card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 11px 12px; cursor: pointer; box-shadow: var(--shadow-sm);
+    transition: transform 0.12s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+  .kb-card:hover { border-color: var(--border-strong); box-shadow: var(--shadow-md); transform: translateY(-1px); }
+  .kb-card-title { font-size: 13.5px; font-weight: 600; line-height: 1.35; margin-bottom: 6px; }
+  .kb-card-foot { display: flex; justify-content: space-between; align-items: center; gap: 6px; margin-top: 8px; }
+  .kb-move-btn {
+    border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+    border-radius: 7px; padding: 2px 7px; font-size: 11px; cursor: pointer;
+  }
+  .kb-move-btn:hover { border-color: var(--accent); color: var(--accent); }
+  .kb-mobile-tabs { display: none; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+
+  /* Workspace Files Split */
+  .files-split { display: grid; grid-template-columns: 300px 1fr; gap: 16px; align-items: start; }
+  .breadcrumb { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 13px; margin-bottom: 10px; }
+  .crumb-btn { border: none; background: transparent; color: var(--accent); font-weight: 560; cursor: pointer; padding: 2px 4px; border-radius: 6px; }
+  .crumb-btn:hover { background: var(--accent-soft); }
+  .file-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 8px 10px; border-radius: 10px; cursor: pointer; font-size: 13px;
+    border: 1px solid transparent; transition: background 0.12s ease;
+  }
+  .file-row:hover { background: var(--surface-2); }
+  .file-row.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 560; }
+  .file-row-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1; }
+  .file-row-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .csv-wrap { overflow-x: auto; max-height: 56vh; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
+
   @media (max-width: 900px) {
     .mobile-topbar { display: flex; }
     .sidebar { position: fixed; top: 0; bottom: 0; left: 0; transform: translateX(-105%); box-shadow: var(--shadow-lg); }
     .sidebar.open { transform: translateX(0); }
     .drawer-backdrop.open { display: block; }
     .page-container { padding: 16px 14px 32px 14px; }
-    .skills-split { grid-template-columns: 1fr; }
+    .skills-split, .files-split { grid-template-columns: 1fr; }
+    .kb-mobile-tabs { display: flex; }
+    .kanban-board { grid-template-columns: 1fr; }
     .model-bar-row { grid-template-columns: 125px 1fr 72px; }
     .chat-header { padding: 10px 14px; }
     .composer-dock { padding: 8px 12px 14px 12px; }
@@ -590,6 +633,14 @@
           <button class="nav-btn active" data-tab="chat" onclick="showTab('chat', this)">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
             Web Chat
+          </button>
+          <button class="nav-btn" data-tab="kanban" onclick="showTab('kanban', this)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="5" height="18" rx="1.5"/><rect x="10" y="3" width="5" height="12" rx="1.5"/><rect x="17" y="3" width="4" height="15" rx="1.5"/></svg>
+            Kanban Board
+          </button>
+          <button class="nav-btn" data-tab="files" onclick="showTab('files', this)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
+            Workspace Files
           </button>
           <button class="nav-btn" data-tab="memory" onclick="showTab('memory', this)">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
@@ -689,6 +740,47 @@
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>
               </button>
             </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 1B: VISUAL KANBAN BOARD -->
+      <section id="tab-kanban" class="page-container hidden" style="max-width:1320px;">
+        <div class="page-header">
+          <div>
+            <h2 class="page-title">Kanban Board</h2>
+            <p class="page-sub">Live two-way sync with <code>kanban.json</code> and all 15 built-in <code>kanban_*</code> agent tools.</p>
+          </div>
+          <div class="row">
+            <button class="btn-secondary btn-sm" onclick="loadKanban()">Refresh</button>
+            <button class="btn" onclick="openNewTaskModal()">+ New Task</button>
+          </div>
+        </div>
+        <div id="kbMobileTabs" class="kb-mobile-tabs"></div>
+        <div id="kanbanBoard" class="kanban-board">
+          <div class="muted">Loading board...</div>
+        </div>
+      </section>
+
+      <!-- TAB 1C: SANDBOXED WORKSPACE FILES EXPLORER -->
+      <section id="tab-files" class="page-container hidden" style="max-width:1240px;">
+        <div class="page-header">
+          <div>
+            <h2 class="page-title">Workspace Files</h2>
+            <p class="page-sub">Sandboxed explorer for notes, Markdown, CSVs, and project files. Secrets (<code>.env</code>, keys, tokens) are blocked.</p>
+          </div>
+          <div class="row">
+            <button class="btn-secondary btn-sm" onclick="loadWorkspaceFiles(currentFilesDir)">Refresh</button>
+            <button class="btn" onclick="openNewFileModal()">+ New File</button>
+          </div>
+        </div>
+        <div class="files-split">
+          <div class="card" style="padding:14px;">
+            <div id="filesBreadcrumb" class="breadcrumb"></div>
+            <div id="filesList" class="muted">Loading...</div>
+          </div>
+          <div class="card" id="fileViewerCard">
+            <div class="muted" style="padding:24px 0;text-align:center;">Select a file on the left to preview, edit, or download.</div>
           </div>
         </div>
       </section>
@@ -1085,6 +1177,133 @@
   </div>
 </div>
 
+<!-- KANBAN NEW TASK MODAL -->
+<div id="newTaskModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeNewTaskModal()">
+  <div class="modal">
+    <h3>New Kanban Task</h3>
+    <div style="display:flex;flex-direction:column;gap:10px;margin:12px 0;">
+      <div>
+        <label class="field-label" for="kbNewTitle">Title</label>
+        <input id="kbNewTitle" type="text" placeholder="e.g. Review Q2 invoice reconciliation" />
+      </div>
+      <div>
+        <label class="field-label" for="kbNewDesc">Description</label>
+        <textarea id="kbNewDesc" class="field-input" rows="3" placeholder="Details or acceptance criteria..."></textarea>
+      </div>
+      <div class="grid">
+        <div>
+          <label class="field-label" for="kbNewStatus">Column</label>
+          <select id="kbNewStatus" class="field-input">
+            <option value="todo">To Do</option>
+            <option value="in_progress">In Progress</option>
+            <option value="review">Review</option>
+            <option value="blocked">Blocked</option>
+            <option value="done">Done</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="kbNewPriority">Priority</label>
+          <select id="kbNewPriority" class="field-input">
+            <option value="high">High</option>
+            <option value="medium" selected>Medium</option>
+            <option value="low">Low</option>
+          </select>
+        </div>
+      </div>
+      <div>
+        <label class="field-label" for="kbNewLabels">Labels (comma-separated)</label>
+        <input id="kbNewLabels" type="text" placeholder="finance, urgent, ops" />
+      </div>
+    </div>
+    <div class="row" style="justify-content:flex-end;">
+      <button class="btn-secondary" onclick="closeNewTaskModal()">Cancel</button>
+      <button class="btn" onclick="submitNewTask()">Create Task</button>
+    </div>
+  </div>
+</div>
+
+<!-- KANBAN TASK DETAIL MODAL -->
+<div id="taskDetailModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeTaskDetailModal()">
+  <div class="modal" style="max-width:560px;max-height:88vh;overflow-y:auto;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+      <h3 style="margin:0;">Task Details</h3>
+      <span id="kbDetId" class="pill"></span>
+    </div>
+    <div style="display:flex;flex-direction:column;gap:10px;margin:12px 0;">
+      <div>
+        <label class="field-label" for="kbDetTitle">Title</label>
+        <input id="kbDetTitle" type="text" />
+      </div>
+      <div>
+        <label class="field-label" for="kbDetDesc">Description</label>
+        <textarea id="kbDetDesc" class="field-input" rows="4"></textarea>
+      </div>
+      <div class="grid">
+        <div>
+          <label class="field-label" for="kbDetStatus">Status</label>
+          <select id="kbDetStatus" class="field-input">
+            <option value="todo">To Do</option>
+            <option value="in_progress">In Progress</option>
+            <option value="review">Review</option>
+            <option value="blocked">Blocked</option>
+            <option value="done">Done</option>
+          </select>
+        </div>
+        <div>
+          <label class="field-label" for="kbDetPriority">Priority</label>
+          <select id="kbDetPriority" class="field-input">
+            <option value="high">High</option>
+            <option value="medium">Medium</option>
+            <option value="low">Low</option>
+          </select>
+        </div>
+      </div>
+      <div>
+        <label class="field-label" for="kbDetLabels">Labels (comma-separated)</label>
+        <input id="kbDetLabels" type="text" />
+      </div>
+      <div class="row" style="justify-content:space-between;">
+        <button class="btn-danger btn-sm" onclick="deleteActiveTask()">Delete Task</button>
+        <div class="row">
+          <button class="btn-secondary btn-sm" onclick="closeTaskDetailModal()">Close</button>
+          <button class="btn btn-sm" onclick="saveActiveTask()">Save Changes</button>
+        </div>
+      </div>
+      <hr style="border:none;border-top:1px solid var(--border);margin:6px 0;" />
+      <div>
+        <div class="field-label">Comments</div>
+        <div id="kbDetComments" style="display:flex;flex-direction:column;gap:6px;margin-bottom:8px;"></div>
+        <div class="row">
+          <input id="kbCommentInput" type="text" placeholder="Add a comment..." style="flex:1;" />
+          <button class="btn btn-sm" onclick="submitTaskComment()">Post</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- NEW WORKSPACE FILE MODAL -->
+<div id="newFileModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeNewFileModal()">
+  <div class="modal">
+    <h3>Create Workspace File</h3>
+    <p class="muted" style="margin-top:0;">Allowed text extensions: <code>.md</code>, <code>.txt</code>, <code>.csv</code>, <code>.json</code>, <code>.yaml</code>, code files.</p>
+    <div style="display:flex;flex-direction:column;gap:10px;margin:12px 0;">
+      <div>
+        <label class="field-label" for="wfNewPath">Relative Path</label>
+        <input id="wfNewPath" type="text" placeholder="e.g. 01-riset/notes.md" />
+      </div>
+      <div>
+        <label class="field-label" for="wfNewContent">Initial Content</label>
+        <textarea id="wfNewContent" class="field-input" rows="5" placeholder="# Title"></textarea>
+      </div>
+    </div>
+    <div class="row" style="justify-content:flex-end;">
+      <button class="btn-secondary" onclick="closeNewFileModal()">Cancel</button>
+      <button class="btn" onclick="submitNewFile()">Create File</button>
+    </div>
+  </div>
+</div>
+
 <!-- TOAST CONTAINER -->
 <div id="toastWrap" class="toast-wrap"></div>
 
@@ -1096,6 +1315,12 @@
   let chatAbortCtrl = null;
   let es = null;
   let skillsCache = [];
+  let kanbanTasksCache = [];
+  let activeKanbanTaskId = null;
+  let activeKanbanMobileCol = 'all';
+  let currentFilesDir = '';
+  let activeFileData = null;
+  let activeFileEditMode = false;
 
   function authHeaders() {
     const tok = document.getElementById('apiToken').value.trim();
@@ -1269,6 +1494,8 @@
   function reloadActiveTabData() {
     loadSystemHealth();
     loadSessions();
+    if (activeTab === 'kanban') loadKanban();
+    if (activeTab === 'files') loadWorkspaceFiles(currentFilesDir);
     if (activeTab === 'budget') { loadBudget(); loadRouterConfig(); }
     if (activeTab === 'memory') loadMemory();
     if (activeTab === 'skills') loadSkills();
@@ -1656,6 +1883,392 @@
       } catch (_) {}
     }
     if (chatAbortCtrl) chatAbortCtrl.abort();
+  }
+
+  // ========================================================================
+  // VISUAL KANBAN BOARD (Wave 10)
+  // ========================================================================
+  const KB_COLS = [
+    { key: 'todo', label: 'To Do' },
+    { key: 'in_progress', label: 'In Progress' },
+    { key: 'review', label: 'Review' },
+    { key: 'blocked', label: 'Blocked' },
+    { key: 'done', label: 'Done' }
+  ];
+  function prioPillClass(p) {
+    if (p === 'high') return 'pill err';
+    if (p === 'low') return 'pill ok';
+    return 'pill warn';
+  }
+  async function loadKanban() {
+    try {
+      const d = await apiFetch(profileQuery('/api/dashboard/kanban'), { headers: authHeaders() });
+      kanbanTasksCache = d.tasks || [];
+      renderKanbanBoard(d.counts || {});
+    } catch (_) {}
+  }
+  function renderKanbanBoard(counts) {
+    const mob = document.getElementById('kbMobileTabs');
+    mob.innerHTML = '<button class="btn-secondary btn-sm" onclick="setKanbanMobileCol(\'all\')">All (' + kanbanTasksCache.length + ')</button>'
+      + KB_COLS.map(c => '<button class="btn-secondary btn-sm" onclick="setKanbanMobileCol(\'' + c.key + '\')">' + c.label + ' (' + (counts[c.key] || 0) + ')</button>').join('');
+
+    const board = document.getElementById('kanbanBoard');
+    board.innerHTML = '';
+    const isMobile = window.innerWidth <= 900;
+
+    KB_COLS.forEach((col, colIdx) => {
+      if (isMobile && activeKanbanMobileCol !== 'all' && activeKanbanMobileCol !== col.key) return;
+      const colTasks = kanbanTasksCache.filter(t => (t.status || 'todo') === col.key);
+      const colEl = document.createElement('div');
+      colEl.className = 'kb-col';
+      colEl.dataset.status = col.key;
+      colEl.ondragover = (e) => { e.preventDefault(); colEl.classList.add('drag-over'); };
+      colEl.ondragleave = () => colEl.classList.remove('drag-over');
+      colEl.ondrop = async (e) => {
+        e.preventDefault();
+        colEl.classList.remove('drag-over');
+        const taskId = e.dataTransfer.getData('text/plain');
+        if (taskId) await moveKanbanTask(taskId, col.key);
+      };
+
+      const hdr = document.createElement('div');
+      hdr.className = 'kb-col-hdr';
+      hdr.innerHTML = '<span class="kb-col-title">' + col.label + '</span><span class="pill">' + colTasks.length + '</span>';
+      colEl.appendChild(hdr);
+
+      if (!colTasks.length) {
+        const empty = document.createElement('div');
+        empty.className = 'muted';
+        empty.style.padding = '8px 4px';
+        empty.textContent = 'No tasks';
+        colEl.appendChild(empty);
+      }
+
+      colTasks.forEach((task) => {
+        const card = document.createElement('div');
+        card.className = 'kb-card';
+        card.draggable = true;
+        card.ondragstart = (e) => e.dataTransfer.setData('text/plain', task.id);
+        card.onclick = () => openTaskDetailModal(task.id);
+
+        const labelsHtml = (task.labels || []).slice(0, 3).map(l => '<span class="pill">' + escapeHtml(l) + '</span>').join(' ');
+        const commentsCount = (task.comments || []).length;
+        const prevCol = colIdx > 0 ? KB_COLS[colIdx - 1].key : null;
+        const nextCol = colIdx < KB_COLS.length - 1 ? KB_COLS[colIdx + 1].key : null;
+
+        card.innerHTML = '<div class="kb-card-title">' + escapeHtml(task.title) + '</div>'
+          + '<div style="display:flex;flex-wrap:wrap;gap:4px;">'
+          + '<span class="' + prioPillClass(task.priority) + '">' + escapeHtml(task.priority || 'medium') + '</span>'
+          + labelsHtml + '</div>'
+          + '<div class="kb-card-foot">'
+          + '<span class="muted">' + (commentsCount ? (commentsCount + ' comment' + (commentsCount > 1 ? 's' : '')) : task.id) + '</span>'
+          + '<div style="display:flex;gap:4px;">'
+          + (prevCol ? '<button class="kb-move-btn" title="Move left" onclick="event.stopPropagation();moveKanbanTask(\'' + escapeHtml(task.id) + '\',\'' + prevCol + '\')">←</button>' : '')
+          + (nextCol ? '<button class="kb-move-btn" title="Move right" onclick="event.stopPropagation();moveKanbanTask(\'' + escapeHtml(task.id) + '\',\'' + nextCol + '\')">→</button>' : '')
+          + '</div></div>';
+        colEl.appendChild(card);
+      });
+      board.appendChild(colEl);
+    });
+  }
+  function setKanbanMobileCol(col) {
+    activeKanbanMobileCol = col;
+    const counts = {};
+    KB_COLS.forEach(c => { counts[c.key] = kanbanTasksCache.filter(t => t.status === c.key).length; });
+    renderKanbanBoard(counts);
+  }
+  async function moveKanbanTask(id, newStatus) {
+    try {
+      await apiFetch(profileQuery('/api/dashboard/kanban'), {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({ profile: activeProfile, id, status: newStatus })
+      });
+      showToast('Moved task to ' + newStatus.replace('_', ' '), false);
+      await loadKanban();
+    } catch (_) {}
+  }
+  function openNewTaskModal() { document.getElementById('newTaskModal').classList.remove('hidden'); }
+  function closeNewTaskModal() { document.getElementById('newTaskModal').classList.add('hidden'); }
+  async function submitNewTask() {
+    const title = document.getElementById('kbNewTitle').value.trim();
+    if (!title) { showToast('Task title is required.', true); return; }
+    const labels = document.getElementById('kbNewLabels').value.split(',').map(s => s.trim()).filter(Boolean);
+    try {
+      await apiFetch(profileQuery('/api/dashboard/kanban'), {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          profile: activeProfile,
+          title,
+          description: document.getElementById('kbNewDesc').value,
+          status: document.getElementById('kbNewStatus').value,
+          priority: document.getElementById('kbNewPriority').value,
+          labels
+        })
+      });
+      closeNewTaskModal();
+      document.getElementById('kbNewTitle').value = '';
+      document.getElementById('kbNewDesc').value = '';
+      document.getElementById('kbNewLabels').value = '';
+      showToast('Created task "' + title + '".', false);
+      await loadKanban();
+    } catch (_) {}
+  }
+  function openTaskDetailModal(id) {
+    const task = kanbanTasksCache.find(t => t.id === id);
+    if (!task) return;
+    activeKanbanTaskId = id;
+    document.getElementById('kbDetId').textContent = task.id;
+    document.getElementById('kbDetTitle').value = task.title || '';
+    document.getElementById('kbDetDesc').value = task.description || '';
+    document.getElementById('kbDetStatus').value = task.status || 'todo';
+    document.getElementById('kbDetPriority').value = task.priority || 'medium';
+    document.getElementById('kbDetLabels').value = (task.labels || []).join(', ');
+    renderTaskComments(task.comments || []);
+    document.getElementById('taskDetailModal').classList.remove('hidden');
+  }
+  function closeTaskDetailModal() { document.getElementById('taskDetailModal').classList.add('hidden'); activeKanbanTaskId = null; }
+  function renderTaskComments(comments) {
+    const el = document.getElementById('kbDetComments');
+    if (!comments.length) { el.innerHTML = '<div class="muted">No comments yet.</div>'; return; }
+    el.innerHTML = comments.map(c =>
+      '<div style="padding:8px 10px;border-radius:10px;background:var(--surface);border:1px solid var(--border);font-size:12.5px;">'
+      + '<div style="display:flex;justify-content:space-between;"><strong>' + escapeHtml(c.author || 'user') + '</strong>'
+      + '<span class="muted">' + escapeHtml((c.created_at || '').slice(0, 16).replace('T', ' ')) + '</span></div>'
+      + '<div style="margin-top:4px;">' + escapeHtml(c.body || '') + '</div></div>'
+    ).join('');
+  }
+  async function saveActiveTask() {
+    if (!activeKanbanTaskId) return;
+    const labels = document.getElementById('kbDetLabels').value.split(',').map(s => s.trim()).filter(Boolean);
+    try {
+      await apiFetch(profileQuery('/api/dashboard/kanban'), {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({
+          profile: activeProfile,
+          id: activeKanbanTaskId,
+          title: document.getElementById('kbDetTitle').value.trim(),
+          description: document.getElementById('kbDetDesc').value,
+          status: document.getElementById('kbDetStatus').value,
+          priority: document.getElementById('kbDetPriority').value,
+          labels
+        })
+      });
+      showToast('Task updated.', false);
+      closeTaskDetailModal();
+      await loadKanban();
+    } catch (_) {}
+  }
+  async function submitTaskComment() {
+    if (!activeKanbanTaskId) return;
+    const inp = document.getElementById('kbCommentInput');
+    const body = inp.value.trim();
+    if (!body) return;
+    try {
+      const d = await apiFetch(profileQuery('/api/dashboard/kanban/comment'), {
+        method: 'POST',
+        headers: authHeaders(),
+        body: JSON.stringify({ profile: activeProfile, id: activeKanbanTaskId, author: 'dashboard', body })
+      });
+      inp.value = '';
+      if (d.task) renderTaskComments(d.task.comments || []);
+      showToast('Comment added.', false);
+      await loadKanban();
+    } catch (_) {}
+  }
+  async function deleteActiveTask() {
+    if (!activeKanbanTaskId) return;
+    try {
+      await apiFetch(profileQuery('/api/dashboard/kanban?id=' + encodeURIComponent(activeKanbanTaskId)), {
+        method: 'DELETE',
+        headers: authHeaders()
+      });
+      closeTaskDetailModal();
+      showToast('Task deleted.', false);
+      await loadKanban();
+    } catch (_) {}
+  }
+
+  // ========================================================================
+  // SANDBOXED WORKSPACE FILES EXPLORER (Wave 10)
+  // ========================================================================
+  function formatFileSize(bytes) {
+    const n = Number(bytes || 0);
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    return (n / (1024 * 1024)).toFixed(2) + ' MB';
+  }
+  function parseCsvRows(text) {
+    const rows = [];
+    let row = [], field = '', inQuotes = false;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (inQuotes) {
+        if (ch === '"' && text[i + 1] === '"') { field += '"'; i++; }
+        else if (ch === '"') { inQuotes = false; }
+        else { field += ch; }
+      } else {
+        if (ch === '"') { inQuotes = true; }
+        else if (ch === ',') { row.push(field); field = ''; }
+        else if (ch === '\n' || ch === '\r') {
+          if (ch === '\r' && text[i + 1] === '\n') i++;
+          row.push(field); field = '';
+          if (row.some(c => c !== '')) rows.push(row);
+          row = [];
+        } else { field += ch; }
+      }
+    }
+    if (field !== '' || row.length) { row.push(field); rows.push(row); }
+    return rows;
+  }
+  async function loadWorkspaceFiles(relDir) {
+    currentFilesDir = relDir || '';
+    try {
+      const d = await apiFetch('/api/dashboard/files?path=' + encodeURIComponent(currentFilesDir), { headers: authHeaders() });
+      renderFilesBreadcrumb(d.path || '');
+      const el = document.getElementById('filesList');
+      const entries = d.entries || [];
+      el.innerHTML = '';
+      if (!entries.length) { el.innerHTML = '<div class="muted" style="padding:8px;">Empty directory</div>'; return; }
+      entries.forEach((item) => {
+        const row = document.createElement('div');
+        const isSel = activeFileData && activeFileData.path === item.path;
+        row.className = 'file-row' + (isSel ? ' active' : '');
+        const icon = item.is_dir
+          ? '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--accent)" stroke-width="1.8"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>'
+          : '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+        row.innerHTML = '<div class="file-row-left">' + icon + '<span class="file-row-name">' + escapeHtml(item.name) + '</span></div>'
+          + '<span class="muted">' + (item.is_dir ? '' : formatFileSize(item.size_bytes)) + '</span>';
+        row.onclick = () => item.is_dir ? loadWorkspaceFiles(item.path) : openWorkspaceFile(item.path);
+        el.appendChild(row);
+      });
+    } catch (_) {}
+  }
+  function renderFilesBreadcrumb(relPath) {
+    const el = document.getElementById('filesBreadcrumb');
+    let html = '<button class="crumb-btn" onclick="loadWorkspaceFiles(\'\')">Home</button>';
+    if (relPath) {
+      const parts = relPath.split('/').filter(Boolean);
+      let acc = '';
+      parts.forEach((p) => {
+        acc = acc ? (acc + '/' + p) : p;
+        html += '<span class="muted">/</span><button class="crumb-btn" onclick="loadWorkspaceFiles(\'' + escapeHtml(acc) + '\')">' + escapeHtml(p) + '</button>';
+      });
+    }
+    el.innerHTML = html;
+  }
+  async function openWorkspaceFile(relPath) {
+    try {
+      const d = await apiFetch('/api/dashboard/files/read?path=' + encodeURIComponent(relPath), { headers: authHeaders() });
+      activeFileData = d;
+      activeFileEditMode = !(d.ext === 'md' || d.ext === 'csv');
+      renderActiveFileViewer();
+      loadWorkspaceFiles(currentFilesDir);
+    } catch (_) {}
+  }
+  function renderActiveFileViewer() {
+    const card = document.getElementById('fileViewerCard');
+    if (!activeFileData) {
+      card.innerHTML = '<div class="muted" style="padding:24px 0;text-align:center;">Select a file on the left to preview, edit, or download.</div>';
+      return;
+    }
+    const f = activeFileData;
+    const dlBtn = '<button class="btn-secondary btn-sm" onclick="downloadWorkspaceFile(\'' + escapeHtml(f.path) + '\')">Download</button>';
+    if (f.is_binary) {
+      card.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;">'
+        + '<div><h3 class="card-title" style="margin:0;">' + escapeHtml(f.name) + '</h3>'
+        + '<span class="muted">' + escapeHtml(f.path) + ' · ' + formatFileSize(f.size_bytes) + ' · Binary file</span></div>'
+        + dlBtn + '</div>'
+        + '<div class="muted" style="margin-top:16px;padding:18px;border-radius:12px;background:var(--surface);border:1px solid var(--border);">Binary file preview is disabled to prevent corruption. Use Download to open locally.</div>';
+      return;
+    }
+
+    const canPreview = (f.ext === 'md' || f.ext === 'csv');
+    const toggleBtn = canPreview
+      ? '<button class="btn-secondary btn-sm" onclick="toggleFileEditMode()">' + (activeFileEditMode ? 'Preview' : 'Edit') + '</button>'
+      : '';
+    const saveBtn = activeFileEditMode
+      ? '<button class="btn btn-sm" onclick="saveActiveWorkspaceFile()">Save</button>'
+      : '';
+
+    let bodyHtml = '';
+    if (!activeFileEditMode && f.ext === 'md') {
+      bodyHtml = '<div class="md-body" style="padding-top:10px;">' + renderMarkdown(f.content || '') + '</div>';
+    } else if (!activeFileEditMode && f.ext === 'csv') {
+      const rows = parseCsvRows(f.content || '');
+      if (!rows.length) {
+        bodyHtml = '<div class="muted" style="padding-top:10px;">Empty CSV file.</div>';
+      } else {
+        let tbl = '<div class="csv-wrap" style="margin-top:12px;"><table class="data-table"><thead><tr>'
+          + rows[0].map(h => '<th>' + escapeHtml(h) + '</th>').join('') + '</tr></thead><tbody>';
+        for (let i = 1; i < rows.length; i++) {
+          tbl += '<tr>' + rows[i].map(c => '<td>' + escapeHtml(c) + '</td>').join('') + '</tr>';
+        }
+        tbl += '</tbody></table></div>';
+        bodyHtml = tbl;
+      }
+    } else {
+      bodyHtml = '<textarea id="wfEditorText" class="field-input" rows="18" style="margin-top:12px;">' + escapeHtml(f.content || '') + '</textarea>';
+    }
+
+    card.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding-bottom:10px;border-bottom:1px solid var(--border);">'
+      + '<div><h3 class="card-title" style="margin:0;">' + escapeHtml(f.name) + '</h3>'
+      + '<span class="muted">' + escapeHtml(f.path) + ' · ' + formatFileSize(f.size_bytes) + '</span></div>'
+      + '<div class="row">' + toggleBtn + saveBtn + dlBtn + '</div></div>'
+      + bodyHtml;
+  }
+  function toggleFileEditMode() {
+    activeFileEditMode = !activeFileEditMode;
+    renderActiveFileViewer();
+  }
+  async function saveActiveWorkspaceFile() {
+    if (!activeFileData) return;
+    const editor = document.getElementById('wfEditorText');
+    if (!editor) return;
+    const content = editor.value;
+    try {
+      await apiFetch('/api/dashboard/files/write', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({ path: activeFileData.path, content })
+      });
+      activeFileData.content = content;
+      activeFileData.size_bytes = content.length;
+      showToast('Saved ' + activeFileData.path, false);
+      renderActiveFileViewer();
+      loadWorkspaceFiles(currentFilesDir);
+    } catch (_) {}
+  }
+  function downloadWorkspaceFile(relPath) {
+    const tok = document.getElementById('apiToken').value.trim();
+    let url = '/api/dashboard/files/download?path=' + encodeURIComponent(relPath);
+    if (tok) url += '&token=' + encodeURIComponent(tok);
+    window.open(url, '_blank');
+  }
+  function openNewFileModal() {
+    const prefix = currentFilesDir ? (currentFilesDir + '/') : '';
+    document.getElementById('wfNewPath').value = prefix + 'note.md';
+    document.getElementById('wfNewContent').value = '';
+    document.getElementById('newFileModal').classList.remove('hidden');
+  }
+  function closeNewFileModal() { document.getElementById('newFileModal').classList.add('hidden'); }
+  async function submitNewFile() {
+    const path = document.getElementById('wfNewPath').value.trim();
+    const content = document.getElementById('wfNewContent').value;
+    if (!path) { showToast('File path is required.', true); return; }
+    try {
+      await apiFetch('/api/dashboard/files/write', {
+        method: 'PUT',
+        headers: authHeaders(),
+        body: JSON.stringify({ path, content })
+      });
+      closeNewFileModal();
+      showToast('Created ' + path, false);
+      await loadWorkspaceFiles(currentFilesDir);
+      await openWorkspaceFile(path);
+    } catch (_) {}
   }
 
   // Memory & Persona
