@@ -370,7 +370,7 @@ async fn test_wave10_workspace_files_functional_and_fail_closed_security() {
         );
     }
 
-    // 6. Verify SPA HTML includes Wave 10 UI + preserves all 6 existing markers
+    // 6. Verify SPA HTML includes Wave 10 UI + preserves all 6 existing markers + Wave 10.1 iPad viewport hotfix
     let html = client
         .get(format!("{base}/dashboard"))
         .send()
@@ -384,6 +384,15 @@ async fn test_wave10_workspace_files_functional_and_fail_closed_security() {
     assert!(html.contains("Workspace Files"));
     assert!(html.contains("kanbanBoard"));
     assert!(html.contains("filesBreadcrumb"));
+    // Wave 10.1 iPadOS/iOS viewport & composer anti-clipping regression checks
+    assert!(html.contains("viewport-fit=cover"));
+    assert!(html.contains("100dvh"));
+    assert!(html.contains("visualViewport"));
+    assert!(html.contains("safe-area-inset-bottom"));
+    assert!(
+        !html.contains("height: 100vh"),
+        "SPA must not use rigid `height: 100vh` (clips composer on iPadOS/iOS Safari)"
+    );
 
     srv.shutdown();
 }
