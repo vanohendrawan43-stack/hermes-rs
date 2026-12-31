@@ -3,8 +3,8 @@
 #![cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
 
 use egui::{
-    Align, Button, CollapsingHeader, Frame, Key, Layout, Margin, RichText, ScrollArea, Stroke,
-    TextEdit,
+    Align, Button, CollapsingHeader, Frame, Key, Label, Layout, Margin, RichText, ScrollArea,
+    Stroke, TextEdit,
 };
 
 use crate::app::{ChatMessageUi, HermesDesktopApp};
@@ -20,6 +20,8 @@ const STARTER_PROMPTS: &[&str] = &[
 
 pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
     let pal = app.palette;
+    let panel_w = ui.available_width().max(320.0);
+    ui.set_max_width(panel_w);
 
     // Header
     ui.horizontal(|ui| {
@@ -62,9 +64,12 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
     ScrollArea::vertical()
         .id_salt("chat_messages_scroll")
         .max_height(scroll_h)
+        .max_width(panel_w)
+        .auto_shrink([false, false])
         .stick_to_bottom(true)
         .show(ui, |ui| {
-            ui.set_width(ui.available_width());
+            ui.set_max_width(panel_w);
+            ui.set_width((panel_w - 8.0).max(280.0));
             if app.messages.is_empty() {
                 ui.add_space(40.0);
                 ui.vertical_centered(|ui| {
@@ -99,6 +104,7 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
             } else {
                 for (idx, msg) in app.messages.iter().enumerate() {
                     if msg.role == "user" {
+                        let user_max_w = (panel_w * 0.72).max(220.0);
                         ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
                             Frame::new()
                                 .fill(pal.user_bubble)
@@ -106,25 +112,31 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                 .corner_radius(14.0)
                                 .inner_margin(Margin::symmetric(14, 10))
                                 .show(ui, |ui| {
-                                    ui.set_max_width((ui.available_width() * 0.72).max(260.0));
+                                    ui.set_max_width(user_max_w);
                                     ui.with_layout(Layout::top_down(Align::LEFT), |ui| {
-                                        ui.label(
-                                            RichText::new(&msg.content)
-                                                .size(14.0)
-                                                .color(pal.text),
+                                        ui.add(
+                                            Label::new(
+                                                RichText::new(&msg.content)
+                                                    .size(14.0)
+                                                    .color(pal.text),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
                                         );
                                     });
                                 });
                         });
                     } else {
-                        // Assistant open layout
+                        // Assistant open layout with locked width
+                        let asst_w = (panel_w - 36.0).max(240.0);
                         Frame::new()
                             .fill(pal.card)
                             .stroke(Stroke::new(1.0_f32, pal.border))
                             .corner_radius(14.0)
                             .inner_margin(Margin::symmetric(16, 12))
                             .show(ui, |ui| {
-                                ui.set_width((ui.available_width() - 12.0).max(260.0));
+                                ui.set_max_width(asst_w);
+                                ui.set_width(asst_w);
                                 ui.label(
                                     RichText::new("Hermes")
                                         .size(11.5)
@@ -242,7 +254,7 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
         ui.add_space(4.0);
     }
 
-    // Composer Card
+    // Composer Card (locked to panel_w so Send/Stop never clip off-screen)
     let mut trigger_send = false;
     Frame::new()
         .fill(pal.card)
@@ -250,6 +262,8 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
         .corner_radius(14.0)
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
+            ui.set_max_width((panel_w - 24.0).max(280.0));
+            ui.set_width((panel_w - 24.0).max(280.0));
             let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
             let resp = ui.add(
                 TextEdit::multiline(&mut app.chat_input)

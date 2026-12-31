@@ -7,7 +7,7 @@ use hermes_desktop::files_core::{
     write_workspace_file,
 };
 use hermes_desktop::kanban_core::{add_comment, create_task, list_tasks_sorted, update_task};
-use hermes_desktop::markdown::{MarkdownBlock, parse_markdown};
+use hermes_desktop::markdown::{MarkdownBlock, parse_markdown, wrap_plain_text_lines};
 use hermes_desktop::prefs::{DesktopPrefs, ThemeMode};
 use hermes_tools::builtin::kanban::{KanbanStore, build_all_kanban_tools};
 use hermes_types::paths::HermesPaths;
@@ -208,4 +208,37 @@ fn test_desktop_prefs_persistence_theme_and_last_profile() {
     let reloaded = DesktopPrefs::load(paths.home());
     assert_eq!(reloaded.theme, ThemeMode::Dark);
     assert_eq!(reloaded.last_profile, "coding");
+}
+
+#[test]
+fn test_markdown_and_wrap_handle_long_paragraphs_and_urls_without_panic() {
+    let long_url = "https://example.com/very/long/path/segment/".repeat(8);
+    let long_md = format!(
+        "# Long Content Test\n\n\
+         This is a very long paragraph with **bold words**, *italic notes*, `inline_code_identifier`, \
+         and an unbroken URL {long_url} that must wrap cleanly without panicking or overflowing.\n\n\
+         - Bullet with long URL: {long_url}\n\
+         - Second bullet with multi-byte UTF-8: Halo dunia — café • → ←\n"
+    );
+    let blocks = parse_markdown(&long_md);
+    assert!(
+        blocks
+            .iter()
+            .any(|b| matches!(b, MarkdownBlock::Paragraph(_)))
+    );
+    assert!(
+        blocks
+            .iter()
+            .any(|b| matches!(b, MarkdownBlock::BulletList(items) if items.len() == 2))
+    );
+
+    let wrapped = wrap_plain_text_lines(&long_md, 48);
+    assert!(wrapped.len() > 8);
+    for line in &wrapped {
+        assert!(
+            line.chars().count() <= 48,
+            "wrapped line exceeded max width: {} chars",
+            line.chars().count()
+        );
+    }
 }

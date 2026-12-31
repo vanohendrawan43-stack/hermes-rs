@@ -234,7 +234,7 @@ async fn run_conversation_inner(
 
         let api_started = Instant::now();
         // Inner API retry & failover loop.
-        let response = match call_api_with_retry(
+        let mut response = match call_api_with_retry(
             agent,
             &tools,
             current_max_tokens,
@@ -307,21 +307,73 @@ async fn run_conversation_inner(
             |u| u.input_tokens as usize,
         );
 
+        let mut inline_tool_call_truncated = false;
+        if response
+            .message
+            .tool_calls
+            .as_ref()
+            .is_none_or(Vec::is_empty)
+            && let Some(raw_text) = response
+                .message
+                .content
+                .as_ref()
+                .map(MessageContent::as_text)
+        {
+            match extract_inline_json_tool_calls(&raw_text) {
+                InlineToolExtraction::None => {}
+                InlineToolExtraction::Parsed {
+                    clean_prefix,
+                    tool_calls,
+                } => {
+                    response.message.tool_calls = Some(tool_calls);
+                    response.message.content = if clean_prefix.is_empty() {
+                        None
+                    } else {
+                        Some(MessageContent::Text(clean_prefix))
+                    };
+                }
+                InlineToolExtraction::Truncated { clean_prefix } => {
+                    response.message.content = if clean_prefix.is_empty() {
+                        None
+                    } else {
+                        Some(MessageContent::Text(clean_prefix))
+                    };
+                    inline_tool_call_truncated = true;
+                }
+            }
+        }
+
         let has_tool_calls = response
             .message
             .tool_calls
             .as_ref()
             .is_some_and(|v| !v.is_empty());
 
-        let action = decide_turn_action(
-            response.finish_reason,
-            has_tool_calls,
-            continuation_count,
-            current_max_tokens,
-            prompt_tokens,
-            agent.config.context_length,
-            agent.fallback_transport.is_some() && !used_fallback_model,
-        );
+        let action = if inline_tool_call_truncated {
+            let headroom = agent.config.context_length.saturating_sub(prompt_tokens);
+            if continuation_count < crate::state_machine::MAX_CONTINUATION_NUDGES
+                && headroom > crate::state_machine::MIN_CONTINUATION_HEADROOM
+            {
+                let boosted = (current_max_tokens.saturating_mul(2))
+                    .min(headroom.min(u32::MAX as usize) as u32)
+                    .max(current_max_tokens);
+                TurnAction::RetryTruncatedToolCall {
+                    boosted_max_tokens: boosted,
+                }
+            } else {
+                TurnAction::Finalize
+            }
+        } else {
+            decide_turn_action(
+                response.finish_reason,
+                has_tool_calls,
+                continuation_count,
+                current_max_tokens,
+                prompt_tokens,
+                agent.config.context_length,
+                agent.fallback_transport.is_some() && !used_fallback_model,
+            )
+        };
 
         match action {
             TurnAction::ExecuteTools => {
@@ -474,6 +526,13 @@ async fn run_conversation_inner(
                 let mut cleaned = strip_leaked_xml_tools(&strip_think_blocks(&combined))
                     .trim()
                     .to_owned();
+                match extract_inline_json_tool_calls(&cleaned) {
+                    InlineToolExtraction::None => {}
+                    InlineToolExtraction::Parsed { clean_prefix, .. }
+                    | InlineToolExtraction::Truncated { clean_prefix } => {
+                        cleaned = clean_prefix;
+                    }
+                }
 
                 // Guard against empty visible content on reasoning-only or tool-only completions (Wave 3 Bug #5).
                 if cleaned.is_empty() {
@@ -742,4 +801,181 @@ fn drain_steers_into_messages(agent: &mut AIAgent) -> CoreResult<()> {
         agent.push_and_persist(Message::user(steer.text))?;
     }
     Ok(())
+}
+
+/// Result of inspecting assistant text for leaked inline JSON `{"tool_calls":[...]}` payloads.
+#[derive(Debug, Clone, PartialEq)]
+pub enum InlineToolExtraction {
+    None,
+    Parsed {
+        clean_prefix: String,
+        tool_calls: Vec<ToolCall>,
+    },
+    Truncated {
+        clean_prefix: String,
+    },
+}
+
+/// Detects and extracts inline JSON `{"tool_calls":[...]}` blocks (plain or inside fenced
+/// ```` ```json ... ``` ```` blocks) emitted in assistant text by proxy/compat models.
+pub fn extract_inline_json_tool_calls(content: &str) -> InlineToolExtraction {
+    let bytes = content.as_bytes();
+    let needle = "\"tool_calls\"";
+    let mut search_from = 0usize;
+    let mut brace_start = None;
+
+    while let Some(rel) = content[search_from..].find(needle) {
+        let key_pos = search_from + rel;
+        // Walk backwards across ASCII whitespace to see if `{` immediately precedes `"tool_calls"`.
+        let mut back = key_pos;
+        while back > 0 && bytes[back - 1].is_ascii_whitespace() {
+            back -= 1;
+        }
+        if back > 0 && bytes[back - 1] == b'{' {
+            // Confirm `:` follows `"tool_calls"` after optional whitespace.
+            let mut fwd = key_pos + needle.len();
+            while fwd < bytes.len() && bytes[fwd].is_ascii_whitespace() {
+                fwd += 1;
+            }
+            if fwd < bytes.len() && bytes[fwd] == b':' {
+                brace_start = Some(back - 1);
+                break;
+            }
+        }
+        search_from = key_pos + needle.len();
+    }
+
+    let Some(start) = brace_start else {
+        return InlineToolExtraction::None;
+    };
+
+    // Strip any immediately preceding fenced code block opener (e.g. ```json or ```) from prefix.
+    let mut prefix_end = start;
+    let before = content[..start].trim_end();
+    if let Some(fence_line_start) = before.rfind("```") {
+        let after_fence = &before[fence_line_start + 3..];
+        if !after_fence.contains('\n')
+            && after_fence
+                .trim()
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            prefix_end = fence_line_start;
+        }
+    }
+    let clean_prefix = content[..prefix_end].trim_end().to_string();
+
+    // Scan forward from `{` to find matching `}`, respecting JSON string literals and escapes.
+    let mut depth = 0i32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut brace_end = None;
+
+    for (offset, ch) in content[start..].char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    brace_end = Some(start + offset + 1);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let Some(end) = brace_end else {
+        return InlineToolExtraction::Truncated { clean_prefix };
+    };
+
+    let json_slice = &content[start..end];
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json_slice) else {
+        return InlineToolExtraction::Truncated { clean_prefix };
+    };
+    let Some(arr) = val.get("tool_calls").and_then(|v| v.as_array()) else {
+        return InlineToolExtraction::Truncated { clean_prefix };
+    };
+    if arr.is_empty() {
+        return InlineToolExtraction::Truncated { clean_prefix };
+    }
+
+    let mut calls = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let fn_obj = item.get("function").unwrap_or(item);
+        let Some(name) = fn_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return InlineToolExtraction::Truncated { clean_prefix };
+        };
+        let arguments = match fn_obj.get("arguments") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "{}".to_string()),
+            None => "{}".to_string(),
+        };
+        calls.push(ToolCall {
+            id: format!("call_inline_{idx}"),
+            call_type: "function".to_string(),
+            function: hermes_types::wire::ToolCallFunction {
+                name: name.to_string(),
+                arguments,
+            },
+            thought_signature: None,
+            extra: std::collections::BTreeMap::new(),
+        });
+    }
+
+    InlineToolExtraction::Parsed {
+        clean_prefix,
+        tool_calls: calls,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_inline_json_tool_calls_valid() {
+        let content = "Saya akan menjalankan kode berikut:\n```json\n{\"tool_calls\":[{\"name\":\"execute_code\",\"arguments\":{\"code\":\"print(1)\"}}]}\n```";
+        match extract_inline_json_tool_calls(content) {
+            InlineToolExtraction::Parsed {
+                clean_prefix,
+                tool_calls,
+            } => {
+                assert_eq!(clean_prefix, "Saya akan menjalankan kode berikut:");
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(tool_calls[0].id, "call_inline_0");
+                assert_eq!(tool_calls[0].function.name, "execute_code");
+                assert!(tool_calls[0].function.arguments.contains("print(1)"));
+            }
+            other => panic!("expected Parsed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_extract_inline_json_tool_calls_truncated() {
+        let content = "Sebentar, saya cek dulu.\n{\"tool_calls\":[{\"name\":\"execute_code\",\"arguments\":{\"code\":\"import os";
+        match extract_inline_json_tool_calls(content) {
+            InlineToolExtraction::Truncated { clean_prefix } => {
+                assert_eq!(clean_prefix, "Sebentar, saya cek dulu.");
+                assert!(!clean_prefix.contains("{\"tool_calls\""));
+            }
+            other => panic!("expected Truncated, got {other:?}"),
+        }
+    }
 }

@@ -19,7 +19,7 @@ use crate::backend::{
 use crate::files_core::{FileContentKind, ReadWorkspaceFile, WorkspaceEntry};
 use crate::kanban_core::KanbanTask;
 use crate::prefs::{DesktopPrefs, ThemeMode};
-use crate::theme::{ThemePalette, apply_theme};
+use crate::theme::{ThemePalette, apply_theme, install_system_fonts};
 use crate::toast::ToastManager;
 use crate::views;
 
@@ -211,6 +211,7 @@ impl HermesDesktopApp {
         model_override: Option<String>,
     ) -> Self {
         egui_extras::install_image_loaders(&cc.egui_ctx);
+        install_system_fonts(&cc.egui_ctx);
         let prefs = DesktopPrefs::load(root_paths.home());
         let palette = apply_theme(&cc.egui_ctx, prefs.theme);
         let initial_profile = profile_override.unwrap_or_else(|| prefs.last_profile.clone());
@@ -497,6 +498,9 @@ impl HermesDesktopApp {
             }
             TurnEvent::ToolStarted { call_id, name, .. } => {
                 let msg = self.ensure_streaming_assistant_msg();
+                if !msg.content.is_empty() && !msg.content.ends_with('\n') {
+                    msg.content.push_str("\n\n");
+                }
                 msg.tools.push(ToolPillUi {
                     call_id,
                     name,
@@ -535,7 +539,7 @@ impl HermesDesktopApp {
             }
             TurnEvent::TurnFinished { final_text, .. } => {
                 let msg = self.ensure_streaming_assistant_msg();
-                if msg.content.trim().is_empty() && !final_text.trim().is_empty() {
+                if !final_text.trim().is_empty() {
                     msg.content = final_text;
                 }
                 self.is_streaming = false;

@@ -255,14 +255,85 @@ fn is_numbered_item(trimmed: &str) -> Option<&str> {
     }
 }
 
+/// Headless-safe helper that wraps long lines/URLs to a bounded character width without panicking.
+pub fn wrap_plain_text_lines(text: &str, max_cols: usize) -> Vec<String> {
+    let limit = max_cols.max(8);
+    let mut out = Vec::new();
+    for raw_line in text.lines() {
+        if raw_line.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut current = String::new();
+        let mut current_len = 0usize;
+        for word in raw_line.split_whitespace() {
+            let wlen = word.chars().count();
+            if current_len == 0 {
+                if wlen <= limit {
+                    current.push_str(word);
+                    current_len = wlen;
+                } else {
+                    // Long URL/token: split cleanly on char boundaries.
+                    let mut chunk = String::new();
+                    let mut clen = 0usize;
+                    for ch in word.chars() {
+                        chunk.push(ch);
+                        clen += 1;
+                        if clen >= limit {
+                            out.push(std::mem::take(&mut chunk));
+                            clen = 0;
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        current = chunk;
+                        current_len = clen;
+                    }
+                }
+            } else if current_len + 1 + wlen <= limit {
+                current.push(' ');
+                current.push_str(word);
+                current_len += 1 + wlen;
+            } else {
+                out.push(std::mem::take(&mut current));
+                current_len = 0;
+                if wlen <= limit {
+                    current.push_str(word);
+                    current_len = wlen;
+                } else {
+                    let mut chunk = String::new();
+                    let mut clen = 0usize;
+                    for ch in word.chars() {
+                        chunk.push(ch);
+                        clen += 1;
+                        if clen >= limit {
+                            out.push(std::mem::take(&mut chunk));
+                            clen = 0;
+                        }
+                    }
+                    if !chunk.is_empty() {
+                        current = chunk;
+                        current_len = clen;
+                    }
+                }
+            }
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+    }
+    out
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
 pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePalette) {
     use egui::text::LayoutJob;
-    use egui::{Color32, FontFamily, FontId, Frame, Margin, RichText, Stroke, TextFormat};
+    use egui::{Color32, FontFamily, FontId, Frame, Label, Margin, RichText, Stroke, TextFormat};
 
     let blocks = parse_markdown(raw);
-    let build_job = |spans: &[InlineSpan]| -> LayoutJob {
+    let build_job = |spans: &[InlineSpan], wrap_width: f32| -> LayoutJob {
         let mut job = LayoutJob::default();
+        job.wrap.max_width = wrap_width.max(120.0);
+        job.wrap.break_anywhere = false;
         for sp in spans {
             match sp {
                 InlineSpan::Plain(s) => {
@@ -317,6 +388,8 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
         job
     };
 
+    let base_wrap_w = ui.available_width().max(120.0);
+
     for (idx, block) in blocks.iter().enumerate() {
         match block {
             MarkdownBlock::Heading { level, text } => {
@@ -326,23 +399,31 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                     _ => 15.0,
                 };
                 ui.add_space(4.0);
-                ui.label(RichText::new(text).size(size).strong().color(pal.text));
+                ui.add(
+                    Label::new(RichText::new(text).size(size).strong().color(pal.text))
+                        .wrap()
+                        .selectable(true),
+                );
                 ui.add_space(2.0);
             }
             MarkdownBlock::Paragraph(spans) => {
-                ui.label(build_job(spans));
+                let job = build_job(spans, base_wrap_w);
+                ui.add(Label::new(job).wrap().selectable(true));
                 ui.add_space(4.0);
             }
             MarkdownBlock::BulletList(items) => {
+                let item_w = (ui.available_width() - 24.0).max(120.0);
                 for item in items {
                     ui.horizontal_top(|ui| {
                         ui.label(RichText::new("•").color(pal.accent).strong());
-                        ui.label(build_job(item));
+                        let job = build_job(item, item_w);
+                        ui.add(Label::new(job).wrap().selectable(true));
                     });
                 }
                 ui.add_space(4.0);
             }
             MarkdownBlock::NumberedList(items) => {
+                let item_w = (ui.available_width() - 24.0).max(120.0);
                 for (n, item) in items.iter().enumerate() {
                     ui.horizontal_top(|ui| {
                         ui.label(
@@ -350,7 +431,8 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                                 .color(pal.accent)
                                 .strong(),
                         );
-                        ui.label(build_job(item));
+                        let job = build_job(item, item_w);
+                        ui.add(Label::new(job).wrap().selectable(true));
                     });
                 }
                 ui.add_space(4.0);
@@ -362,6 +444,7 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                     .corner_radius(10.0)
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
+                        ui.set_max_width(base_wrap_w);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(lang).size(11.5).monospace().color(pal.muted));
                             ui.with_layout(
@@ -382,7 +465,7 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                             .id_salt(("md_code", idx, code.len()))
                             .show(ui, |ui| {
                                 ui.add(
-                                    egui::Label::new(
+                                    Label::new(
                                         RichText::new(code).monospace().size(12.5).color(pal.text),
                                     )
                                     .selectable(true),
@@ -398,24 +481,41 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                     .corner_radius(10.0)
                     .inner_margin(Margin::same(8))
                     .show(ui, |ui| {
-                        egui::Grid::new(("md_tbl", idx, headers.len()))
-                            .striped(true)
-                            .spacing([12.0, 6.0])
+                        ui.set_max_width(base_wrap_w);
+                        egui::ScrollArea::horizontal()
+                            .id_salt(("md_tbl_scroll", idx, headers.len()))
                             .show(ui, |ui| {
-                                for h in headers {
-                                    ui.label(RichText::new(h).strong().color(pal.text));
-                                }
-                                ui.end_row();
-                                for row in rows {
-                                    for cell in row {
-                                        ui.label(RichText::new(cell).color(Color32::from_rgb(
-                                            pal.text.r(),
-                                            pal.text.g(),
-                                            pal.text.b(),
-                                        )));
-                                    }
-                                    ui.end_row();
-                                }
+                                egui::Grid::new(("md_tbl", idx, headers.len()))
+                                    .striped(true)
+                                    .spacing([12.0, 6.0])
+                                    .show(ui, |ui| {
+                                        for h in headers {
+                                            ui.add(
+                                                Label::new(
+                                                    RichText::new(h).strong().color(pal.text),
+                                                )
+                                                .wrap()
+                                                .selectable(true),
+                                            );
+                                        }
+                                        ui.end_row();
+                                        for row in rows {
+                                            for cell in row {
+                                                ui.add(
+                                                    Label::new(RichText::new(cell).color(
+                                                        Color32::from_rgb(
+                                                            pal.text.r(),
+                                                            pal.text.g(),
+                                                            pal.text.b(),
+                                                        ),
+                                                    ))
+                                                    .wrap()
+                                                    .selectable(true),
+                                                );
+                                            }
+                                            ui.end_row();
+                                        }
+                                    });
                             });
                     });
                 ui.add_space(6.0);

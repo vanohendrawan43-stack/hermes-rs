@@ -2,9 +2,44 @@
 
 #![cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
 
-use egui::{Color32, CornerRadius, Stroke, Style, Visuals};
+use std::sync::Arc;
+
+use egui::{Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Stroke, Style, Visuals};
 
 use crate::prefs::ThemeMode;
+
+/// Loads crisp native Windows system fonts (`Segoe UI` + `Consolas`) with safe fallback
+/// to `egui`'s bundled fonts if unavailable.
+pub fn install_system_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::default();
+    let mut changed = false;
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+            fonts
+                .font_data
+                .insert("segoe_ui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Proportional) {
+                fam.insert(0, "segoe_ui".to_owned());
+            }
+            changed = true;
+        }
+        if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+            fonts
+                .font_data
+                .insert("consolas".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            if let Some(fam) = fonts.families.get_mut(&FontFamily::Monospace) {
+                fam.insert(0, "consolas".to_owned());
+            }
+            changed = true;
+        }
+    }
+
+    if changed {
+        ctx.set_fonts(fonts);
+    }
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ThemePalette {

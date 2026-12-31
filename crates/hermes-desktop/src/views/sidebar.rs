@@ -30,16 +30,22 @@ pub fn render_sidebar(app: &mut HermesDesktopApp, ctx: &egui::Context) {
                             .color(pal.text),
                     );
                     let status_text = if app.is_streaming {
-                        "● Streaming..."
+                        "Streaming..."
                     } else {
-                        "● Ready"
+                        "Ready"
                     };
                     let status_col = if app.is_streaming {
                         pal.warn
                     } else {
                         pal.accent
                     };
-                    ui.label(RichText::new(status_text).size(11.5).color(status_col));
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 14.0), egui::Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.5, status_col);
+                        ui.label(RichText::new(status_text).size(11.5).color(status_col));
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let toggle_lbl = match app.prefs.theme {
@@ -104,7 +110,68 @@ pub fn render_sidebar(app: &mut HermesDesktopApp, ctx: &egui::Context) {
 
             ui.add_space(10.0);
 
-            // Main scrollable middle: Navigation + Recent Sessions
+            // Recent Sessions right below + New Chat (immediately visible without scrolling to bottom)
+            ui.label(
+                RichText::new("RECENT SESSIONS")
+                    .size(10.5)
+                    .strong()
+                    .color(pal.muted),
+            );
+            ScrollArea::vertical()
+                .id_salt("sidebar_sessions_scroll")
+                .max_height(130.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    let sessions_snapshot = app.sessions.clone();
+                    if sessions_snapshot.is_empty() {
+                        ui.label(
+                            RichText::new("No sessions yet")
+                                .size(11.5)
+                                .italics()
+                                .color(pal.muted),
+                        );
+                    } else {
+                        for sess in sessions_snapshot.iter().take(12) {
+                            let is_active = sess.id == app.active_session_id;
+                            ui.horizontal(|ui| {
+                                let label = truncate_chars(&sess.title, 22);
+                                let fill = if is_active {
+                                    pal.accent_soft
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                };
+                                let text_col = if is_active { pal.accent } else { pal.text };
+                                if ui
+                                    .add_sized(
+                                        [ui.available_width() - 26.0, 24.0],
+                                        Button::new(
+                                            RichText::new(label).size(12.0).color(text_col),
+                                        )
+                                        .fill(fill)
+                                        .stroke(Stroke::NONE),
+                                    )
+                                    .clicked()
+                                {
+                                    app.active_tab = ActiveTab::Chat;
+                                    app.send_cmd(UiCommand::SelectSession(sess.id.clone()));
+                                }
+                                if ui
+                                    .small_button(RichText::new("×").color(pal.muted))
+                                    .on_hover_text("Archive session")
+                                    .clicked()
+                                {
+                                    app.send_cmd(UiCommand::DeleteSession(sess.id.clone()));
+                                }
+                            });
+                        }
+                    }
+                });
+
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(6.0);
+
+            // Main scrollable navigation: Workspace & Operations
             let footer_h = 74.0;
             let mid_h = (ui.available_height() - footer_h).max(120.0);
             ScrollArea::vertical()
@@ -140,46 +207,6 @@ pub fn render_sidebar(app: &mut HermesDesktopApp, ctx: &egui::Context) {
                     nav_button(app, ui, ActiveTab::Mcp, "MCP Servers");
                     nav_button(app, ui, ActiveTab::Telemetry, "Live Telemetry");
                     nav_button(app, ui, ActiveTab::Settings, "Settings");
-
-                    ui.add_space(12.0);
-                    ui.label(
-                        RichText::new("RECENT SESSIONS")
-                            .size(10.5)
-                            .strong()
-                            .color(pal.muted),
-                    );
-                    let sessions_snapshot = app.sessions.clone();
-                    for sess in sessions_snapshot.iter().take(12) {
-                        let is_active = sess.id == app.active_session_id;
-                        ui.horizontal(|ui| {
-                            let label = truncate_chars(&sess.title, 22);
-                            let fill = if is_active {
-                                pal.accent_soft
-                            } else {
-                                egui::Color32::TRANSPARENT
-                            };
-                            let text_col = if is_active { pal.accent } else { pal.text };
-                            if ui
-                                .add_sized(
-                                    [ui.available_width() - 26.0, 24.0],
-                                    Button::new(RichText::new(label).size(12.0).color(text_col))
-                                        .fill(fill)
-                                        .stroke(Stroke::NONE),
-                                )
-                                .clicked()
-                            {
-                                app.active_tab = ActiveTab::Chat;
-                                app.send_cmd(UiCommand::SelectSession(sess.id.clone()));
-                            }
-                            if ui
-                                .small_button(RichText::new("×").color(pal.muted))
-                                .on_hover_text("Archive session")
-                                .clicked()
-                            {
-                                app.send_cmd(UiCommand::DeleteSession(sess.id.clone()));
-                            }
-                        });
-                    }
                 });
 
             ui.add_space(6.0);
