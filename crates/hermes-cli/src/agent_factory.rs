@@ -599,7 +599,18 @@ fn maybe_wrap_model_router(
 pub fn build_production_agent_sync(
     opts: ProductionAgentOptions,
 ) -> Result<BuiltProductionAgent, String> {
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let cwd = lookup_env_key("HERMES_WORKSPACE_DIR", &opts.dotenv)
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .or_else(|| {
+            opts.cfg
+                .terminal
+                .cwd
+                .as_deref()
+                .map(PathBuf::from)
+                .filter(|p| p.is_dir())
+        })
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let model = opts
         .model_override
         .unwrap_or_else(|| opts.cfg.model.default.clone());

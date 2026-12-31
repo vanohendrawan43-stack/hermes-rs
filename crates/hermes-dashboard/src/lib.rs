@@ -223,9 +223,11 @@ impl DashboardState {
             .map(|(_, d)| d)
             .unwrap_or_else(|_| Arc::clone(&self.db));
         let _ = ensure_budget_ledger_schema(&db);
+        // Each profile has its own isolated `state.db`; pass `""` so rows recorded under
+        // `"default"` or the profile's own name are all aggregated cleanly (DESK-05).
         let snap = BudgetGuard::new(Arc::clone(&db), self.budget_config.clone())
             .ok()
-            .map(|g| g.snapshot(None, profile));
+            .map(|g| g.snapshot(None, ""));
 
         let breakdown = db.with_read(|conn| {
             let mut by_model: BTreeMap<String, Value> = BTreeMap::new();
@@ -276,7 +278,7 @@ impl DashboardState {
         });
 
         let (by_model, by_session) = breakdown.unwrap_or_default();
-        let daily_series = daily_series_last_n_days(&db, profile, 14);
+        let daily_series = daily_series_last_n_days(&db, "", 14);
         json!({
             "profile": profile,
             "snapshot": snap,
@@ -498,6 +500,15 @@ pub async fn handle_dashboard_http_with_query(
                     500,
                     &json!({ "error": format!("failed to save profile SOUL.md: {e}") }),
                 ));
+            }
+            // Inherit root `.env` into new profile if it does not have one yet (so API keys work immediately).
+            let root_env = HermesPaths::from_home(&state.home_dir).root().join(".env");
+            if !prof_paths.env_path().exists()
+                && root_env.is_file()
+                && let Ok(env_text) = std::fs::read_to_string(&root_env)
+            {
+                let clean_env = env_text.strip_prefix('\u{FEFF}').unwrap_or(&env_text);
+                let _ = atomic_write_text(&prof_paths.env_path(), clean_env, ".env.");
             }
             let info = DashboardState::inspect_profile_dir(raw_name, &prof_dir);
             Some(DashboardHttpResponse::json(

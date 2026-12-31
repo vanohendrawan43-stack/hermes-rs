@@ -8,8 +8,9 @@ use egui::{
 };
 
 use crate::app::{ChatMessageUi, HermesDesktopApp};
-use crate::backend::{PendingChatAttachment, UiCommand};
-use crate::files_core::is_image_ext;
+use crate::backend::UiCommand;
+use crate::clipboard::paste_clipboard_image_to_file;
+use crate::files_core::path_to_file_uri;
 use crate::markdown::render_markdown;
 
 const STARTER_PROMPTS: &[&str] = &[
@@ -22,6 +23,21 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
     let pal = app.palette;
     let panel_w = ui.available_width().max(320.0);
     ui.set_max_width(panel_w);
+
+    // Handle Ctrl+V clipboard image paste (Win+Shift+S / Copy Image).
+    // If clipboard contains plain text (Ok(None)), normal TextEdit paste proceeds untouched.
+    if ui.input(|i| i.modifiers.command && i.key_pressed(Key::V)) {
+        match paste_clipboard_image_to_file(&app.tmp_attachments_dir()) {
+            Ok(Some((path, w, h))) => {
+                if app.attach_path(path) {
+                    app.toasts
+                        .push(format!("Pasted image from clipboard ({w}x{h})"), false);
+                }
+            }
+            Ok(None) => {}
+            Err(err) => app.toasts.push(err, true),
+        }
+    }
 
     // Header
     ui.horizontal(|ui| {
@@ -52,11 +68,14 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
     ui.add_space(6.0);
 
     // Reserve composer height at bottom
-    let composer_reserve = if app.pending_attachments.is_empty() {
+    let mut composer_reserve = if app.pending_attachments.is_empty() {
         118.0
     } else {
         148.0
     };
+    if app.last_chat_error.is_some() {
+        composer_reserve += 58.0;
+    }
     let scroll_h = (ui.available_height() - composer_reserve).max(160.0);
 
     let mut starter_clicked: Option<String> = None;
@@ -71,8 +90,17 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
             ui.set_max_width(panel_w);
             ui.set_width((panel_w - 8.0).max(280.0));
             if app.messages.is_empty() {
-                ui.add_space(40.0);
+                ui.add_space(32.0);
                 ui.vertical_centered(|ui| {
+                    ui.add(
+                        egui::Image::from_bytes(
+                            "bytes://app-icon.png",
+                            include_bytes!("../../assets/app-icon.png"),
+                        )
+                        .fit_to_exact_size(egui::vec2(56.0, 56.0))
+                        .corner_radius(14.0),
+                    );
+                    ui.add_space(10.0);
                     ui.label(
                         RichText::new("Welcome to Hermes Workspace")
                             .size(22.0)
@@ -159,11 +187,15 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                             .corner_radius(8.0)
                                             .inner_margin(8)
                                             .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(&msg.reasoning)
-                                                        .size(12.0)
-                                                        .italics()
-                                                        .color(pal.muted),
+                                                ui.add(
+                                                    Label::new(
+                                                        RichText::new(&msg.reasoning)
+                                                            .size(12.0)
+                                                            .italics()
+                                                            .color(pal.muted),
+                                                    )
+                                                    .wrap()
+                                                    .selectable(true),
                                                 );
                                             });
                                     });
@@ -171,33 +203,79 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
 
                                 if !msg.tools.is_empty() {
                                     ui.add_space(4.0);
-                                    ui.horizontal_wrapped(|ui| {
-                                        for pill in &msg.tools {
-                                            let (bg, fg) = match pill.status.as_str() {
-                                                "running" => (pal.warn_bg, pal.warn),
-                                                "err" => (pal.danger_bg, pal.danger),
-                                                _ => (pal.accent_soft, pal.accent),
-                                            };
-                                            let text = match pill.latency_ms {
-                                                Some(ms) => {
-                                                    format!("{} · {} ({}ms)", pill.name, pill.status, ms)
-                                                }
-                                                None => format!("{} · {}", pill.name, pill.status),
-                                            };
-                                            Frame::new()
-                                                .fill(bg)
-                                                .corner_radius(8.0)
-                                                .inner_margin(Margin::symmetric(8, 3))
-                                                .show(ui, |ui| {
-                                                    ui.label(
+                                    let render_pills = |ui: &mut egui::Ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            for pill in &msg.tools {
+                                                let (bg, fg) = match pill.status.as_str() {
+                                                    "running" => (pal.warn_bg, pal.warn),
+                                                    "err" => (pal.danger_bg, pal.danger),
+                                                    _ => (pal.accent_soft, pal.accent),
+                                                };
+                                                let text = match pill.latency_ms {
+                                                    Some(ms) => {
+                                                        format!(
+                                                            "{} · {} ({}ms)",
+                                                            pill.name, pill.status, ms
+                                                        )
+                                                    }
+                                                    None => {
+                                                        format!("{} · {}", pill.name, pill.status)
+                                                    }
+                                                };
+                                                ui.add(
+                                                    Button::new(
                                                         RichText::new(text)
                                                             .size(11.5)
                                                             .strong()
                                                             .color(fg),
-                                                    );
-                                                });
-                                        }
-                                    });
+                                                    )
+                                                    .fill(bg)
+                                                    .stroke(Stroke::NONE)
+                                                    .corner_radius(8.0)
+                                                    .wrap_mode(egui::TextWrapMode::Extend)
+                                                    .sense(egui::Sense::hover()),
+                                                );
+                                            }
+                                        });
+                                    };
+
+                                    if msg.tools.len() > 6 {
+                                        let ok_cnt =
+                                            msg.tools.iter().filter(|p| p.status == "ok").count();
+                                        let err_cnt =
+                                            msg.tools.iter().filter(|p| p.status == "err").count();
+                                        let run_cnt = msg
+                                            .tools
+                                            .iter()
+                                            .filter(|p| p.status == "running")
+                                            .count();
+                                        let summary = if run_cnt > 0 {
+                                            format!(
+                                                "Tools ({} · {} ok, {} err, {} running)",
+                                                msg.tools.len(),
+                                                ok_cnt,
+                                                err_cnt,
+                                                run_cnt
+                                            )
+                                        } else {
+                                            format!(
+                                                "Tools ({} · {} ok, {} err)",
+                                                msg.tools.len(),
+                                                ok_cnt,
+                                                err_cnt
+                                            )
+                                        };
+                                        let is_active_stream =
+                                            app.is_streaming && idx + 1 == app.messages.len();
+                                        CollapsingHeader::new(
+                                            RichText::new(summary).size(12.0).color(pal.muted),
+                                        )
+                                        .id_salt(("tools_collapse", idx))
+                                        .default_open(is_active_stream)
+                                        .show(ui, render_pills);
+                                    } else {
+                                        render_pills(ui);
+                                    }
                                 }
 
                                 ui.add_space(4.0);
@@ -223,7 +301,43 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
 
     ui.add_space(8.0);
 
-    // Attachment chips
+    // Persistent Error Banner (DESK-07) locked to panel_w so long errors wrap cleanly and
+    // Copy Error / × buttons always stay fully visible.
+    if let Some(err_text) = app.last_chat_error.clone() {
+        let banner_w = (panel_w - 16.0).max(260.0);
+        let text_w = (banner_w - 150.0).max(160.0);
+        Frame::new()
+            .fill(pal.danger_bg)
+            .stroke(Stroke::new(1.0_f32, pal.danger))
+            .corner_radius(10.0)
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_max_width(banner_w);
+                ui.set_width(banner_w);
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_max_width(text_w);
+                        ui.set_width(text_w);
+                        ui.add(
+                            Label::new(RichText::new(&err_text).size(12.5).color(pal.danger))
+                                .wrap()
+                                .selectable(true),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
+                        if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                            app.last_chat_error = None;
+                        }
+                        if ui.small_button("Copy Error").clicked() {
+                            ui.ctx().copy_text(err_text.clone());
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+    }
+
+    // Attachment chips (with 36x36 rounded thumbnail preview for images)
     if !app.pending_attachments.is_empty() {
         let mut remove_idx: Option<usize> = None;
         ui.horizontal_wrapped(|ui| {
@@ -235,12 +349,21 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                     .inner_margin(Margin::symmetric(8, 4))
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            let tag = if att.is_image { "[img]" } else { "[file]" };
-                            ui.label(
-                                RichText::new(format!("{tag} {}", att.name))
-                                    .size(12.0)
-                                    .color(pal.text),
-                            );
+                            if att.is_image {
+                                let uri = path_to_file_uri(&att.path);
+                                ui.add(
+                                    egui::Image::from_uri(uri)
+                                        .fit_to_exact_size(egui::vec2(36.0, 36.0))
+                                        .corner_radius(6.0),
+                                );
+                                ui.label(RichText::new(&att.name).size(12.0).color(pal.text));
+                            } else {
+                                ui.label(
+                                    RichText::new(format!("[file] {}", att.name))
+                                        .size(12.0)
+                                        .color(pal.text),
+                                );
+                            }
                             if ui.small_button("×").clicked() {
                                 remove_idx = Some(i);
                             }
@@ -264,7 +387,14 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
         .show(ui, |ui| {
             ui.set_max_width((panel_w - 24.0).max(280.0));
             ui.set_width((panel_w - 24.0).max(280.0));
-            let enter_pressed = ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
+            // Consume plain Enter BEFORE TextEdit when composer had focus so mid-line Enter
+            // never inserts a stray newline before sending (DESK-16).
+            if app.composer_had_focus
+                && !app.is_streaming
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Enter))
+            {
+                trigger_send = true;
+            }
             let resp = ui.add(
                 TextEdit::multiline(&mut app.chat_input)
                     .hint_text("Message Hermes... (Enter to send, Shift+Enter for newline)")
@@ -272,37 +402,18 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                     .desired_width(f32::INFINITY)
                     .frame(false),
             );
-            if resp.has_focus() && enter_pressed && !app.is_streaming {
-                // Remove trailing newline inserted by Enter
-                if app.chat_input.ends_with('\n') {
-                    app.chat_input.pop();
-                }
-                trigger_send = true;
-            }
+            app.composer_had_focus = resp.has_focus();
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 if ui
                     .button("Attach File / Image")
-                    .on_hover_text("Attach image or text document via native file picker")
+                    .on_hover_text("Attach image or text document via native file picker (or drag-and-drop / Ctrl+V)")
                     .clicked()
                     && let Some(paths) = rfd::FileDialog::new().pick_files()
                 {
                     for path in paths {
-                        let name = path
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_else(|| "file".to_string());
-                        let is_image = path
-                            .extension()
-                            .and_then(|e| e.to_str())
-                            .map(is_image_ext)
-                            .unwrap_or(false);
-                        app.pending_attachments.push(PendingChatAttachment {
-                            path,
-                            name,
-                            is_image,
-                        });
+                        app.attach_path(path);
                     }
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -351,6 +462,7 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                 tools: Vec::new(),
             });
             app.chat_input.clear();
+            app.last_chat_error = None;
             app.is_streaming = true;
             app.scroll_chat_to_bottom = true;
             app.send_cmd(UiCommand::SendMessage { text, attachments });

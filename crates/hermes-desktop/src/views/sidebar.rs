@@ -22,10 +22,18 @@ pub fn render_sidebar(app: &mut HermesDesktopApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             // Brand Header + Theme Toggle
             ui.horizontal(|ui| {
+                ui.add(
+                    egui::Image::from_bytes(
+                        "bytes://app-icon.png",
+                        include_bytes!("../../assets/app-icon.png"),
+                    )
+                    .fit_to_exact_size(egui::vec2(28.0, 28.0))
+                    .corner_radius(7.0),
+                );
                 ui.vertical(|ui| {
                     ui.label(
                         RichText::new("Hermes Workspace")
-                            .size(16.0)
+                            .size(15.5)
                             .strong()
                             .color(pal.text),
                     );

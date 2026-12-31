@@ -15,6 +15,8 @@ pub mod app;
 #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
 pub mod backend;
 #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
+pub mod clipboard;
+#[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
 pub mod theme;
 #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
 pub mod toast;

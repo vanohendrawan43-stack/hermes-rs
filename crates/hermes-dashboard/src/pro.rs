@@ -717,6 +717,9 @@ pub fn handle_backup_get(
                     &paths.cron_dir().join("jobs.json"),
                 )
             })
+            .and_then(|_| {
+                append_file_to_tar(&mut tar, "kanban.json", &prof_dir.join("kanban.json"))
+            })
         {
             return DashboardHttpResponse::json(500, &json!({ "error": e }));
         }

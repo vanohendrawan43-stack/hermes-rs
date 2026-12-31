@@ -312,18 +312,42 @@ impl BudgetGuard {
         let day_cutoff = now - 86_400.0;
         let month_cutoff = now - (30.0 * 86_400.0);
         let res = self.db.with_read(|conn| {
-            let daily: f64 = conn.query_row(
-                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM ext_budget_ledger
-                 WHERE profile=?1 AND timestamp >= ?2",
-                params![profile, day_cutoff],
-                |r| r.get(0),
-            )?;
-            let monthly: f64 = conn.query_row(
-                "SELECT COALESCE(SUM(cost_usd), 0.0) FROM ext_budget_ledger
-                 WHERE profile=?1 AND timestamp >= ?2",
-                params![profile, month_cutoff],
-                |r| r.get(0),
-            )?;
+            let (daily, monthly, total_calls): (f64, f64, i64) = if profile.is_empty() {
+                let d = conn.query_row(
+                    "SELECT COALESCE(SUM(cost_usd), 0.0) FROM ext_budget_ledger
+                     WHERE timestamp >= ?1",
+                    params![day_cutoff],
+                    |r| r.get(0),
+                )?;
+                let m = conn.query_row(
+                    "SELECT COALESCE(SUM(cost_usd), 0.0) FROM ext_budget_ledger
+                     WHERE timestamp >= ?1",
+                    params![month_cutoff],
+                    |r| r.get(0),
+                )?;
+                let c =
+                    conn.query_row("SELECT COUNT(*) FROM ext_budget_ledger", [], |r| r.get(0))?;
+                (d, m, c)
+            } else {
+                let d = conn.query_row(
+                    "SELECT COALESCE(SUM(cost_usd), 0.0) FROM ext_budget_ledger
+                     WHERE profile=?1 AND timestamp >= ?2",
+                    params![profile, day_cutoff],
+                    |r| r.get(0),
+                )?;
+                let m = conn.query_row(
+                    "SELECT COALESCE(SUM(cost_usd), 0.0) FROM ext_budget_ledger
+                     WHERE profile=?1 AND timestamp >= ?2",
+                    params![profile, month_cutoff],
+                    |r| r.get(0),
+                )?;
+                let c = conn.query_row(
+                    "SELECT COUNT(*) FROM ext_budget_ledger WHERE profile=?1",
+                    params![profile],
+                    |r| r.get(0),
+                )?;
+                (d, m, c)
+            };
             let session_spend: f64 = if let Some(sid) = session_id {
                 conn.query_row(
                     "SELECT COALESCE(SUM(cost_usd), 0.0) FROM ext_budget_ledger
@@ -334,11 +358,6 @@ impl BudgetGuard {
             } else {
                 0.0
             };
-            let total_calls: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM ext_budget_ledger WHERE profile=?1",
-                params![profile],
-                |r| r.get(0),
-            )?;
             Ok((daily, monthly, session_spend, total_calls as usize))
         });
 

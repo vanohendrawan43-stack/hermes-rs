@@ -422,3 +422,46 @@ pub fn format_size(bytes: u64) -> String {
         format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
     }
 }
+
+/// Strips Windows extended-length verbatim path prefixes (`\\?\` and `\\?\UNC\`) returned by
+/// `std::fs::canonicalize()` so `egui_extras` image loaders and `explorer.exe` work reliably.
+pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Converts a local filesystem path (including Windows `\\?\D:\...` canonicalized paths and
+/// spaces) into a clean `file:///` URI compatible with `egui::Image::from_uri`.
+pub fn path_to_file_uri(path: &Path) -> String {
+    let clean = strip_windows_verbatim_prefix(path);
+    let norm = clean.to_string_lossy().replace('\\', "/");
+    let encoded = norm.replace(' ', "%20");
+    if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    }
+}
+
+/// Extracts a human-readable error message from a JSON API error body (`{"error":"..."}`),
+/// falling back to trimmed UTF-8 text.
+pub fn extract_api_error_message(body: &[u8]) -> String {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(msg) = val.get("error").and_then(|v| v.as_str())
+        && !msg.trim().is_empty()
+    {
+        return msg.trim().to_string();
+    }
+    let text = String::from_utf8_lossy(body).trim().to_string();
+    if text.is_empty() {
+        "Unknown error".to_string()
+    } else {
+        text
+    }
+}

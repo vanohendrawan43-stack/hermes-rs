@@ -324,16 +324,54 @@ pub fn wrap_plain_text_lines(text: &str, max_cols: usize) -> Vec<String> {
     out
 }
 
+/// Computes proportional column widths for Markdown tables so short columns (e.g. Date/Status)
+/// keep a clean minimum (`72px`) while text/description columns receive proportional space
+/// filling `avail_w` without collapsing into single-word fragments.
+pub fn compute_table_column_widths(
+    headers: &[String],
+    rows: &[Vec<String>],
+    avail_w: f32,
+) -> Vec<f32> {
+    let col_count = headers
+        .len()
+        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+    if col_count == 0 {
+        return Vec::new();
+    }
+    let min_col_w = 72.0_f32;
+    let spacing = 12.0_f32 * col_count.saturating_sub(1) as f32;
+    let usable_w = (avail_w.max(240.0) - spacing).max(min_col_w * col_count as f32);
+
+    let mut weights = vec![4.0_f32; col_count];
+    for (i, h) in headers.iter().enumerate() {
+        weights[i] = weights[i].max((h.chars().count() as f32).clamp(4.0, 48.0));
+    }
+    for row in rows {
+        for (i, cell) in row.iter().enumerate().take(col_count) {
+            weights[i] = weights[i].max((cell.chars().count() as f32).clamp(4.0, 60.0));
+        }
+    }
+
+    let base_total = min_col_w * col_count as f32;
+    let extra = (usable_w - base_total).max(0.0);
+    let weight_sum: f32 = weights.iter().sum::<f32>().max(1.0);
+    weights
+        .into_iter()
+        .map(|w| min_col_w + extra * (w / weight_sum))
+        .collect()
+}
+
 #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
 pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePalette) {
     use egui::text::LayoutJob;
     use egui::{Color32, FontFamily, FontId, Frame, Label, Margin, RichText, Stroke, TextFormat};
 
     let blocks = parse_markdown(raw);
-    let build_job = |spans: &[InlineSpan], wrap_width: f32| -> LayoutJob {
+    let build_job_sized = |spans: &[InlineSpan], wrap_width: f32, font_size: f32| -> LayoutJob {
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap_width.max(120.0);
         job.wrap.break_anywhere = false;
+        let code_size = (font_size - 1.5).max(11.5);
         for sp in spans {
             match sp {
                 InlineSpan::Plain(s) => {
@@ -341,7 +379,7 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                         s,
                         0.0,
                         TextFormat {
-                            font_id: FontId::new(14.5, FontFamily::Proportional),
+                            font_id: FontId::new(font_size, FontFamily::Proportional),
                             color: pal.text,
                             ..Default::default()
                         },
@@ -352,9 +390,9 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                         s,
                         0.0,
                         TextFormat {
-                            font_id: FontId::new(14.5, FontFamily::Proportional),
+                            font_id: FontId::new(font_size, FontFamily::Proportional),
                             color: pal.text,
-                            extra_letter_spacing: 0.2,
+                            extra_letter_spacing: 0.25,
                             ..Default::default()
                         },
                     );
@@ -364,7 +402,7 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                         s,
                         0.0,
                         TextFormat {
-                            font_id: FontId::new(14.5, FontFamily::Proportional),
+                            font_id: FontId::new(font_size, FontFamily::Proportional),
                             color: pal.muted,
                             italics: true,
                             ..Default::default()
@@ -376,7 +414,7 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                         &format!(" {s} "),
                         0.0,
                         TextFormat {
-                            font_id: FontId::new(13.0, FontFamily::Monospace),
+                            font_id: FontId::new(code_size, FontFamily::Monospace),
                             color: pal.accent,
                             background: pal.code_bg,
                             ..Default::default()
@@ -386,6 +424,9 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
             }
         }
         job
+    };
+    let build_job = |spans: &[InlineSpan], wrap_width: f32| -> LayoutJob {
+        build_job_sized(spans, wrap_width, 14.5)
     };
 
     let base_wrap_w = ui.available_width().max(120.0);
@@ -399,11 +440,9 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                     _ => 15.0,
                 };
                 ui.add_space(4.0);
-                ui.add(
-                    Label::new(RichText::new(text).size(size).strong().color(pal.text))
-                        .wrap()
-                        .selectable(true),
-                );
+                let heading_spans = parse_inline(text);
+                let job = build_job_sized(&heading_spans, base_wrap_w, size);
+                ui.add(Label::new(job).wrap().selectable(true));
                 ui.add_space(2.0);
             }
             MarkdownBlock::Paragraph(spans) => {
@@ -475,6 +514,8 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                 ui.add_space(6.0);
             }
             MarkdownBlock::Table { headers, rows } => {
+                let avail_w = (ui.available_width() - 24.0).max(240.0);
+                let col_widths = compute_table_column_widths(headers, rows, avail_w);
                 Frame::new()
                     .fill(pal.card)
                     .stroke(Stroke::new(1.0_f32, pal.border))
@@ -489,29 +530,41 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                                     .striped(true)
                                     .spacing([12.0, 6.0])
                                     .show(ui, |ui| {
-                                        for h in headers {
-                                            ui.add(
-                                                Label::new(
-                                                    RichText::new(h).strong().color(pal.text),
-                                                )
-                                                .wrap()
-                                                .selectable(true),
-                                            );
-                                        }
-                                        ui.end_row();
-                                        for row in rows {
-                                            for cell in row {
+                                        for (c_idx, h) in headers.iter().enumerate() {
+                                            let col_w =
+                                                col_widths.get(c_idx).copied().unwrap_or(100.0);
+                                            ui.vertical(|ui| {
+                                                ui.set_min_width(col_w);
+                                                ui.set_max_width(col_w);
                                                 ui.add(
-                                                    Label::new(RichText::new(cell).color(
-                                                        Color32::from_rgb(
-                                                            pal.text.r(),
-                                                            pal.text.g(),
-                                                            pal.text.b(),
-                                                        ),
-                                                    ))
+                                                    Label::new(
+                                                        RichText::new(h).strong().color(pal.text),
+                                                    )
                                                     .wrap()
                                                     .selectable(true),
                                                 );
+                                            });
+                                        }
+                                        ui.end_row();
+                                        for row in rows {
+                                            for (c_idx, cell) in row.iter().enumerate() {
+                                                let col_w =
+                                                    col_widths.get(c_idx).copied().unwrap_or(100.0);
+                                                ui.vertical(|ui| {
+                                                    ui.set_min_width(col_w);
+                                                    ui.set_max_width(col_w);
+                                                    ui.add(
+                                                        Label::new(RichText::new(cell).color(
+                                                            Color32::from_rgb(
+                                                                pal.text.r(),
+                                                                pal.text.g(),
+                                                                pal.text.b(),
+                                                            ),
+                                                        ))
+                                                        .wrap()
+                                                        .selectable(true),
+                                                    );
+                                                });
                                             }
                                             ui.end_row();
                                         }

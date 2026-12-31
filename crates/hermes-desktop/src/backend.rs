@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use hermes_cli::agent_factory::{
-    LiveMcpConnectionTester, ProductionAgentOptions, build_production_agent,
+    ApprovalNotifyCallback, LiveMcpConnectionTester, ProductionAgentOptions,
+    build_production_agent_sync,
 };
 use hermes_core::agent::{AIAgent, TurnEvent};
 use hermes_core::interrupt::InterruptController;
@@ -21,8 +22,10 @@ use hermes_gateway::cron::store::FileCronStore;
 use hermes_memory::budget::DailyBudgetPoint;
 use hermes_memory::files::MemoryStore;
 use hermes_memory::sqlite::SessionDb;
+use hermes_tools::mcp::McpManager;
 use hermes_types::config::{HermesConfig, RouterConfig};
 use hermes_types::paths::HermesPaths;
+use hermes_types::redaction::log_stderr;
 use hermes_types::traits::{CronJobRecord, CronStore, TelemetrySink};
 use hermes_types::wire::{ContentPart, ImageUrl, MessageContent, Role};
 use parking_lot::Mutex;
@@ -123,6 +126,7 @@ pub enum UiCommand {
     NewSession,
     SelectSession(String),
     DeleteSession(String),
+    RefreshSessions,
     SendMessage {
         text: String,
         attachments: Vec<PendingChatAttachment>,
@@ -240,8 +244,14 @@ pub enum BackendEvent {
         session_id: String,
         messages: Vec<LoadedChatMessage>,
     },
-    TurnEvent(TurnEvent),
-    TurnCompleted,
+    TurnEvent {
+        session_id: String,
+        event: TurnEvent,
+    },
+    TurnCompleted {
+        session_id: String,
+    },
+    ApprovalsUpdated(Vec<PendingApproval>),
     KanbanLoaded(Vec<KanbanTask>),
     FilesListed {
         rel_dir: String,
@@ -329,6 +339,7 @@ struct WorkerState {
     model_override: Option<String>,
     active_session_id: String,
     dash: Arc<DashboardState>,
+    shared_mcp: Option<Arc<McpManager>>,
     cached_agent: Option<Arc<tokio::sync::Mutex<AIAgent>>>,
     active_interrupts: Option<Arc<InterruptController>>,
 }
@@ -372,6 +383,7 @@ impl WorkerState {
             model_override,
             active_session_id: sid,
             dash,
+            shared_mcp: None,
             cached_agent: None,
             active_interrupts: None,
         }
@@ -432,9 +444,15 @@ impl WorkerState {
         map
     }
 
-    fn invalidate_agent(&mut self) {
+    async fn stop_and_invalidate_agent(&mut self, reset_mcp: bool) {
+        if let Some(ref intr) = self.active_interrupts {
+            intr.interrupt(Some("desktop:session_switch"), false).await;
+        }
         self.cached_agent = None;
         self.active_interrupts = None;
+        if reset_mcp {
+            self.shared_mcp = None;
+        }
     }
 
     fn prof_query(&self) -> BTreeMap<String, String> {
@@ -592,10 +610,12 @@ impl WorkerState {
             }
             if let Some(obj) = v["by_model"].as_object() {
                 for (m, stats) in obj {
+                    let tokens = stats["input_tokens"].as_i64().unwrap_or(0)
+                        + stats["output_tokens"].as_i64().unwrap_or(0);
                     bdata.by_model.push((
                         m.clone(),
                         stats["cost_usd"].as_f64().unwrap_or(0.0),
-                        stats["calls"].as_i64().unwrap_or(0),
+                        tokens,
                     ));
                 }
             }
@@ -716,16 +736,75 @@ impl WorkerState {
         }
     }
 
+    async fn ensure_shared_mcp(&mut self, cfg: &HermesConfig) -> Option<Arc<McpManager>> {
+        if self.shared_mcp.is_some() {
+            return self.shared_mcp.clone();
+        }
+        let has_enabled = cfg.mcp_servers.values().any(|s| s.enabled);
+        if !has_enabled {
+            return None;
+        }
+        let mgr = Arc::new(McpManager::new());
+        for (srv_name, srv_cfg) in &cfg.mcp_servers {
+            if !srv_cfg.enabled {
+                continue;
+            }
+            mgr.add_server(srv_name.clone(), srv_cfg.clone());
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(8),
+                mgr.connect_server(srv_name),
+            )
+            .await
+            {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => log_stderr(
+                    "WARN",
+                    "desktop.mcp",
+                    &format!("failed to connect MCP server '{srv_name}': {e}"),
+                ),
+                Err(_) => log_stderr(
+                    "WARN",
+                    "desktop.mcp",
+                    &format!("MCP server '{srv_name}' connection timed out after 8s"),
+                ),
+            }
+        }
+        self.shared_mcp = Some(Arc::clone(&mgr));
+        Some(mgr)
+    }
+
     async fn ensure_agent(&mut self) -> Result<Arc<tokio::sync::Mutex<AIAgent>>, String> {
         if let Some(ref existing) = self.cached_agent {
             return Ok(Arc::clone(existing));
         }
         let prof_paths = self.profile_paths();
         let cfg = HermesConfig::load(&prof_paths).map_err(|e| e.to_string())?;
-        let dotenv = self.merged_dotenv(&prof_paths);
+        let mut dotenv = self.merged_dotenv(&prof_paths);
+        // Propagate effective workspace dir (`--workspace` / `terminal.cwd` / `HERMES_WORKSPACE_DIR`)
+        // so agent file/terminal tools run in the active workspace instead of the `.exe` dir (DESK-06).
+        let ws = self.effective_workspace_dir();
+        if ws.is_dir() {
+            dotenv.insert(
+                "HERMES_WORKSPACE_DIR".to_string(),
+                ws.to_string_lossy().to_string(),
+            );
+        }
+        let shared_mcp = self.ensure_shared_mcp(&cfg).await;
         let tele: Arc<dyn TelemetrySink> =
             Arc::clone(&self.dash.telemetry) as Arc<dyn TelemetrySink>;
-        let built = build_production_agent(ProductionAgentOptions {
+        let dash_for_notify = Arc::clone(&self.dash);
+        let ev_tx_notify = self.ev_tx.clone();
+        let ctx_notify = self.ctx.clone();
+        let approval_notifier: ApprovalNotifyCallback = Arc::new(move |_req_id, cmd, reason| {
+            let pending = dash_for_notify.approvals.list_pending();
+            let _ = ev_tx_notify.send(BackendEvent::ApprovalsUpdated(pending));
+            let _ = ev_tx_notify.send(BackendEvent::Toast {
+                message: format!("Approval needed ({reason}): {cmd}"),
+                is_error: false,
+            });
+            ctx_notify.request_repaint();
+        });
+        let built = build_production_agent_sync(ProductionAgentOptions {
             paths: prof_paths,
             cfg,
             dotenv,
@@ -739,13 +818,12 @@ impl WorkerState {
             yolo: false,
             telemetry: Some(tele),
             approval_queue: Some(Arc::clone(&self.dash.approvals)),
-            approval_notifier: None,
-            shared_mcp: None,
+            approval_notifier: Some(approval_notifier),
+            shared_mcp,
             prompter_override: None,
             desktop_bridge: None,
             skill_filter: None,
-        })
-        .await?;
+        })?;
         self.active_interrupts = Some(Arc::clone(&built.agent.interrupts));
         let arc = Arc::new(tokio::sync::Mutex::new(built.agent));
         self.cached_agent = Some(Arc::clone(&arc));
@@ -759,7 +837,14 @@ impl WorkerState {
                 self.active_profile = prof;
                 self.active_session_id =
                     format!("desk_{}", &Uuid::new_v4().simple().to_string()[..10]);
-                self.invalidate_agent();
+                self.stop_and_invalidate_agent(true).await;
+                if let Ok((_, db)) = self.dash.open_profile_db(Some(&self.active_profile)) {
+                    let _ = db.cleanup_stale_turn_leases();
+                }
+                self.emit(BackendEvent::SessionSelected {
+                    session_id: self.active_session_id.clone(),
+                    messages: Vec::new(),
+                });
                 self.refresh_all().await;
             }
             UiCommand::CreateProfile {
@@ -784,18 +869,24 @@ impl WorkerState {
                 {
                     if r.status < 300 {
                         self.active_profile = name.clone();
-                        self.invalidate_agent();
+                        self.active_session_id =
+                            format!("desk_{}", &Uuid::new_v4().simple().to_string()[..10]);
+                        self.stop_and_invalidate_agent(true).await;
+                        self.emit(BackendEvent::SessionSelected {
+                            session_id: self.active_session_id.clone(),
+                            messages: Vec::new(),
+                        });
                         self.toast(format!("Created profile '{name}'"), false);
                         self.refresh_all().await;
                     } else {
-                        self.toast(String::from_utf8_lossy(&r.body).to_string(), true);
+                        self.toast(files_core::extract_api_error_message(&r.body), true);
                     }
                 }
             }
             UiCommand::NewSession => {
                 self.active_session_id =
                     format!("desk_{}", &Uuid::new_v4().simple().to_string()[..10]);
-                self.invalidate_agent();
+                self.stop_and_invalidate_agent(false).await;
                 self.emit(BackendEvent::SessionSelected {
                     session_id: self.active_session_id.clone(),
                     messages: Vec::new(),
@@ -804,23 +895,32 @@ impl WorkerState {
             }
             UiCommand::SelectSession(sid) => {
                 self.active_session_id = sid.clone();
-                self.invalidate_agent();
+                self.stop_and_invalidate_agent(false).await;
                 let mut messages = Vec::new();
                 if let Ok((_, db)) = self.dash.open_profile_db(Some(&self.active_profile))
                     && let Ok(rows) = db.get_messages(&sid)
                 {
                     for m in rows {
-                        if m.role == Role::System {
+                        // Filter out System and raw Tool result JSON messages (DESK-04).
+                        if matches!(m.role, Role::System | Role::Tool) {
+                            continue;
+                        }
+                        let content = m
+                            .content
+                            .as_ref()
+                            .map(MessageContent::as_text)
+                            .unwrap_or_default();
+                        let reasoning = m.reasoning.or(m.reasoning_content).unwrap_or_default();
+                        if m.role == Role::Assistant
+                            && content.trim().is_empty()
+                            && reasoning.trim().is_empty()
+                        {
                             continue;
                         }
                         messages.push(LoadedChatMessage {
                             role: m.role.as_str().to_string(),
-                            content: m
-                                .content
-                                .as_ref()
-                                .map(MessageContent::as_text)
-                                .unwrap_or_default(),
-                            reasoning: m.reasoning.or(m.reasoning_content).unwrap_or_default(),
+                            content,
+                            reasoning,
                         });
                     }
                 }
@@ -831,18 +931,22 @@ impl WorkerState {
             }
             UiCommand::DeleteSession(sid) => {
                 let path = format!("/api/dashboard/sessions/{sid}");
-                let _ = handle_dashboard_http_with_query(
+                if let Some(r) = handle_dashboard_http_with_query(
                     &self.dash,
                     "DELETE",
                     &path,
                     &self.prof_query(),
                     &[],
                 )
-                .await;
+                .await
+                    && r.status >= 300
+                {
+                    self.toast(files_core::extract_api_error_message(&r.body), true);
+                }
                 if self.active_session_id == sid {
                     self.active_session_id =
                         format!("desk_{}", &Uuid::new_v4().simple().to_string()[..10]);
-                    self.invalidate_agent();
+                    self.stop_and_invalidate_agent(false).await;
                     self.emit(BackendEvent::SessionSelected {
                         session_id: self.active_session_id.clone(),
                         messages: Vec::new(),
@@ -850,14 +954,29 @@ impl WorkerState {
                 }
                 self.load_sessions().await;
             }
+            UiCommand::RefreshSessions => self.load_sessions().await,
             UiCommand::SendMessage { text, attachments } => {
-                let content = build_multimodal_content(&text, &attachments);
+                let turn_sid = self.active_session_id.clone();
+                let (content, oversized_images) = build_multimodal_content(&text, &attachments);
+                if !oversized_images.is_empty() {
+                    self.toast(
+                        format!(
+                            "Image(s) > 8 MB attached as file reference only: {}",
+                            oversized_images.join(", ")
+                        ),
+                        false,
+                    );
+                }
                 let agent_arc = match self.ensure_agent().await {
                     Ok(a) => a,
                     Err(e) => {
-                        self.emit(BackendEvent::TurnEvent(TurnEvent::TurnError(e.clone())));
-                        self.emit(BackendEvent::TurnCompleted);
-                        self.toast(e, true);
+                        self.emit(BackendEvent::TurnEvent {
+                            session_id: turn_sid.clone(),
+                            event: TurnEvent::TurnError(e),
+                        });
+                        self.emit(BackendEvent::TurnCompleted {
+                            session_id: turn_sid,
+                        });
                         return;
                     }
                 };
@@ -867,9 +986,18 @@ impl WorkerState {
                     let (tx, mut rx) = unbounded_channel::<TurnEvent>();
                     let ev_fwd = ev_tx.clone();
                     let ctx_fwd = ctx.clone();
+                    let fwd_sid = turn_sid.clone();
+                    let emitted_error = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let emitted_error_fwd = Arc::clone(&emitted_error);
                     let fwd_task = tokio::spawn(async move {
                         while let Some(ev) = rx.recv().await {
-                            let _ = ev_fwd.send(BackendEvent::TurnEvent(ev));
+                            if matches!(ev, TurnEvent::TurnError(_)) {
+                                emitted_error_fwd.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let _ = ev_fwd.send(BackendEvent::TurnEvent {
+                                session_id: fwd_sid.clone(),
+                                event: ev,
+                            });
                             ctx_fwd.request_repaint();
                         }
                     });
@@ -878,7 +1006,9 @@ impl WorkerState {
                         agent.set_turn_events(Some(tx.clone()));
                         let res = agent.run_conversation_content(content).await;
                         agent.set_turn_events(None);
-                        if let Err(e) = res {
+                        if let Err(e) = res
+                            && !emitted_error.load(std::sync::atomic::Ordering::SeqCst)
+                        {
                             let _ = tx.send(TurnEvent::TurnError(
                                 hermes_types::redaction::sanitize_error_text(&e.to_string()),
                             ));
@@ -886,7 +1016,9 @@ impl WorkerState {
                     }
                     drop(tx);
                     let _ = fwd_task.await;
-                    let _ = ev_tx.send(BackendEvent::TurnCompleted);
+                    let _ = ev_tx.send(BackendEvent::TurnCompleted {
+                        session_id: turn_sid,
+                    });
                     ctx.request_repaint();
                 });
             }
@@ -1001,14 +1133,14 @@ impl WorkerState {
                 .await
                 {
                     if r.status == 200 {
-                        self.invalidate_agent();
+                        self.stop_and_invalidate_agent(false).await;
                         self.toast(
                             format!("Saved {}.md (sessions refreshed)", target.to_uppercase()),
                             false,
                         );
                         self.load_memory().await;
                     } else {
-                        self.toast(String::from_utf8_lossy(&r.body).to_string(), true);
+                        self.toast(files_core::extract_api_error_message(&r.body), true);
                     }
                 }
             }
@@ -1030,11 +1162,11 @@ impl WorkerState {
                 .await
                 {
                     if r.status == 200 {
-                        self.invalidate_agent();
+                        self.stop_and_invalidate_agent(false).await;
                         self.toast(format!("Saved skill '{name}'"), false);
                         self.load_skills().await;
                     } else {
-                        self.toast(String::from_utf8_lossy(&r.body).to_string(), true);
+                        self.toast(files_core::extract_api_error_message(&r.body), true);
                     }
                 }
             }
@@ -1063,12 +1195,12 @@ impl WorkerState {
                 .await
                 {
                     if r.status == 200 {
-                        self.invalidate_agent();
+                        self.stop_and_invalidate_agent(false).await;
                         self.toast("Saved Smart Model Router config.", false);
                         self.emit_profiles_and_status();
                         self.load_budget_and_router().await;
                     } else {
-                        self.toast(String::from_utf8_lossy(&r.body).to_string(), true);
+                        self.toast(files_core::extract_api_error_message(&r.body), true);
                     }
                 }
             }
@@ -1098,22 +1230,28 @@ impl WorkerState {
                         self.toast("Cron job created.", false);
                         self.load_cron_and_approvals().await;
                     } else {
-                        self.toast(String::from_utf8_lossy(&r.body).to_string(), true);
+                        self.toast(files_core::extract_api_error_message(&r.body), true);
                     }
                 }
             }
             UiCommand::DeleteCron(id) => {
                 let mut q = self.prof_query();
                 q.insert("id".to_string(), id);
-                let _ = handle_dashboard_http_with_query(
+                if let Some(r) = handle_dashboard_http_with_query(
                     &self.dash,
                     "DELETE",
                     "/api/dashboard/cron",
                     &q,
                     &[],
                 )
-                .await;
-                self.toast("Cron job deleted.", false);
+                .await
+                {
+                    if r.status < 300 {
+                        self.toast("Cron job deleted.", false);
+                    } else {
+                        self.toast(files_core::extract_api_error_message(&r.body), true);
+                    }
+                }
                 self.load_cron_and_approvals().await;
             }
             UiCommand::ResolveApproval {
@@ -1159,29 +1297,35 @@ impl WorkerState {
                 .await
                 {
                     if r.status == 200 {
-                        self.invalidate_agent();
+                        self.stop_and_invalidate_agent(true).await;
                         self.toast(format!("Saved MCP server '{name}'"), false);
                         self.emit_profiles_and_status();
                         self.load_mcp().await;
                     } else {
-                        self.toast(String::from_utf8_lossy(&r.body).to_string(), true);
+                        self.toast(files_core::extract_api_error_message(&r.body), true);
                     }
                 }
             }
             UiCommand::DeleteMcp(name) => {
                 let mut q = self.prof_query();
                 q.insert("name".to_string(), name.clone());
-                let _ = handle_dashboard_http_with_query(
+                if let Some(r) = handle_dashboard_http_with_query(
                     &self.dash,
                     "DELETE",
                     "/api/dashboard/mcp",
                     &q,
                     &[],
                 )
-                .await;
-                self.invalidate_agent();
-                self.toast(format!("Deleted MCP server '{name}'"), false);
-                self.emit_profiles_and_status();
+                .await
+                {
+                    if r.status < 300 {
+                        self.stop_and_invalidate_agent(true).await;
+                        self.toast(format!("Deleted MCP server '{name}'"), false);
+                        self.emit_profiles_and_status();
+                    } else {
+                        self.toast(files_core::extract_api_error_message(&r.body), true);
+                    }
+                }
                 self.load_mcp().await;
             }
             UiCommand::TestMcp(name) => {
@@ -1256,12 +1400,12 @@ impl WorkerState {
                 .await
                 {
                     if r.status == 200 {
-                        self.invalidate_agent();
+                        self.stop_and_invalidate_agent(false).await;
                         self.toast("Settings saved (sessions refreshed).", false);
                         self.emit_profiles_and_status();
                         self.load_settings().await;
                     } else {
-                        self.toast(String::from_utf8_lossy(&r.body).to_string(), true);
+                        self.toast(files_core::extract_api_error_message(&r.body), true);
                     }
                 }
             }
@@ -1281,7 +1425,7 @@ impl WorkerState {
                 .await
                 {
                     if r.status == 200 {
-                        self.invalidate_agent();
+                        self.stop_and_invalidate_agent(false).await;
                         self.toast(
                             if delete {
                                 format!("Removed .env key '{key}'")
@@ -1292,7 +1436,7 @@ impl WorkerState {
                         );
                         self.load_settings().await;
                     } else {
-                        self.toast(String::from_utf8_lossy(&r.body).to_string(), true);
+                        self.toast(files_core::extract_api_error_message(&r.body), true);
                     }
                 }
             }
@@ -1313,7 +1457,13 @@ impl WorkerState {
                             Err(e) => self.toast(format!("Backup write failed: {e}"), true),
                         }
                     } else {
-                        self.toast("Backup generation failed.", true);
+                        self.toast(
+                            format!(
+                                "Backup failed: {}",
+                                files_core::extract_api_error_message(&r.body)
+                            ),
+                            true,
+                        );
                     }
                 }
             }
@@ -1332,6 +1482,7 @@ fn build_dashboard_state(root: &Path, workspace_override: Option<PathBuf>) -> Ar
                 std::process::abort()
             }),
     );
+    let _ = db.cleanup_stale_turn_leases();
     let mut mem = MemoryStore::new(
         paths.memories_dir(),
         cfg.memory.memory_char_limit,
@@ -1357,40 +1508,60 @@ fn build_dashboard_state(root: &Path, workspace_override: Option<PathBuf>) -> Ar
     )
 }
 
-fn build_multimodal_content(text: &str, attachments: &[PendingChatAttachment]) -> MessageContent {
+fn build_multimodal_content(
+    text: &str,
+    attachments: &[PendingChatAttachment],
+) -> (MessageContent, Vec<String>) {
     if attachments.is_empty() {
-        return MessageContent::Text(text.to_string());
+        return (MessageContent::Text(text.to_string()), Vec::new());
     }
     let mut notes = Vec::new();
     let mut img_parts = Vec::new();
+    let mut oversized_images = Vec::new();
     for att in attachments {
-        if att.is_image
-            && let Ok(bytes) = std::fs::read(&att.path)
-            && bytes.len() <= 8 * 1024 * 1024
-        {
-            let ext = att
-                .path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            let mime = match ext.as_str() {
-                "png" => "image/png",
-                "webp" => "image/webp",
-                _ => "image/jpeg",
-            };
-            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            img_parts.push(ContentPart::ImageUrl {
-                image_url: ImageUrl {
-                    url: format!("data:{mime};base64,{b64}"),
-                    detail: Some("auto".to_string()),
-                },
-            });
-            notes.push(format!(
-                "[Attached Image: name={}, local_path={}]",
-                att.name,
-                att.path.display()
-            ));
+        if att.is_image {
+            match std::fs::read(&att.path) {
+                Ok(bytes) if bytes.len() <= 8 * 1024 * 1024 => {
+                    let ext = att
+                        .path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let mime = match ext.as_str() {
+                        "png" => "image/png",
+                        "webp" => "image/webp",
+                        _ => "image/jpeg",
+                    };
+                    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+                    img_parts.push(ContentPart::ImageUrl {
+                        image_url: ImageUrl {
+                            url: format!("data:{mime};base64,{b64}"),
+                            detail: Some("auto".to_string()),
+                        },
+                    });
+                    notes.push(format!(
+                        "[Attached Image: name={}, local_path={}]",
+                        att.name,
+                        att.path.display()
+                    ));
+                }
+                Ok(_) => {
+                    oversized_images.push(att.name.clone());
+                    notes.push(format!(
+                        "[Attached Image (>8MB, path reference only): name={}, local_path={}]",
+                        att.name,
+                        att.path.display()
+                    ));
+                }
+                Err(_) => {
+                    notes.push(format!(
+                        "[Attached File: name={}, local_path={}]",
+                        att.name,
+                        att.path.display()
+                    ));
+                }
+            }
         } else {
             notes.push(format!(
                 "[Attached File: name={}, local_path={}]",
@@ -1404,12 +1575,13 @@ fn build_multimodal_content(text: &str, attachments: &[PendingChatAttachment]) -
     } else {
         format!("{}\n\n{}", text.trim(), notes.join("\n"))
     };
-    if img_parts.is_empty() {
+    let content = if img_parts.is_empty() {
         MessageContent::Text(combined)
     } else {
         let mut parts = Vec::with_capacity(img_parts.len() + 1);
         parts.push(ContentPart::Text { text: combined });
         parts.extend(img_parts);
         MessageContent::Parts(parts)
-    }
+    };
+    (content, oversized_images)
 }

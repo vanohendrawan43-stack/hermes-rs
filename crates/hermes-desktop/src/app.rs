@@ -142,6 +142,9 @@ pub struct HermesDesktopApp {
     pub active_session_id: String,
     pub messages: Vec<ChatMessageUi>,
     pub chat_input: String,
+    pub composer_had_focus: bool,
+    pub last_chat_error: Option<String>,
+    pub error_history: Vec<(String, String)>,
     pub pending_attachments: Vec<PendingChatAttachment>,
     pub is_streaming: bool,
     pub scroll_chat_to_bottom: bool,
@@ -241,6 +244,9 @@ impl HermesDesktopApp {
             active_session_id: String::new(),
             messages: Vec::new(),
             chat_input: String::new(),
+            composer_had_focus: false,
+            last_chat_error: None,
+            error_history: Vec::new(),
             pending_attachments: Vec::new(),
             is_streaming: false,
             scroll_chat_to_bottom: false,
@@ -304,6 +310,145 @@ impl HermesDesktopApp {
         let _ = self.bridge.cmd_tx.send(cmd);
     }
 
+    pub fn active_profile_dir(&self) -> PathBuf {
+        if self.active_profile.is_empty() || self.active_profile == "default" {
+            self.root_paths.home().to_path_buf()
+        } else {
+            self.root_paths
+                .home()
+                .join("profiles")
+                .join(&self.active_profile)
+        }
+    }
+
+    pub fn tmp_attachments_dir(&self) -> PathBuf {
+        self.active_profile_dir().join("tmp_attachments")
+    }
+
+    pub fn attach_path(&mut self, path: PathBuf) -> bool {
+        if self.pending_attachments.iter().any(|a| a.path == path) {
+            return false;
+        }
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "file".to_string());
+        let is_image = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(crate::files_core::is_image_ext)
+            .unwrap_or(false);
+        if is_image
+            && let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() > 8 * 1024 * 1024
+        {
+            self.toasts.push(
+                format!(
+                    "Image '{name}' is larger than 8 MB and will be attached as a file path reference."
+                ),
+                false,
+            );
+        }
+        self.pending_attachments.push(PendingChatAttachment {
+            path,
+            name,
+            is_image,
+        });
+        true
+    }
+
+    fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {
+        let hovered = ctx.input(|i| i.raw.hovered_files.clone());
+        if !hovered.is_empty() {
+            let pal = self.palette;
+            let screen = ctx.screen_rect();
+            egui::Area::new(egui::Id::new("hermes_dnd_overlay"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(screen.min)
+                .show(ctx, |ui| {
+                    let bg = egui::Color32::from_rgba_unmultiplied(
+                        pal.bg.r(),
+                        pal.bg.g(),
+                        pal.bg.b(),
+                        215,
+                    );
+                    ui.painter().rect_filled(screen, 0.0, bg);
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(screen), |ui| {
+                        ui.centered_and_justified(|ui| {
+                            egui::Frame::new()
+                                .fill(pal.card)
+                                .stroke(egui::Stroke::new(2.0_f32, pal.accent))
+                                .corner_radius(16.0)
+                                .inner_margin(egui::Margin::symmetric(28, 22))
+                                .show(ui, |ui| {
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Drop files or images to attach to Chat",
+                                            )
+                                            .size(18.0)
+                                            .strong()
+                                            .color(pal.accent),
+                                        );
+                                        ui.add_space(6.0);
+                                        for f in hovered.iter().take(6) {
+                                            let lbl = f
+                                                .path
+                                                .as_ref()
+                                                .and_then(|p| p.file_name())
+                                                .map(|s| s.to_string_lossy().to_string())
+                                                .unwrap_or_else(|| f.mime.clone());
+                                            if !lbl.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new(lbl)
+                                                        .size(12.5)
+                                                        .color(pal.muted),
+                                                );
+                                            }
+                                        }
+                                    });
+                                });
+                        });
+                    });
+                });
+        }
+
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if !dropped.is_empty() {
+            let mut attached_count = 0usize;
+            for df in dropped {
+                if let Some(path) = df.path {
+                    if self.attach_path(path) {
+                        attached_count += 1;
+                    }
+                } else if let Some(bytes) = df.bytes {
+                    let name = if df.name.trim().is_empty() {
+                        "dropped.png".to_string()
+                    } else {
+                        df.name.clone()
+                    };
+                    match crate::clipboard::save_dropped_bytes_attachment(
+                        &self.tmp_attachments_dir(),
+                        &name,
+                        &bytes,
+                    ) {
+                        Ok(saved) => {
+                            if self.attach_path(saved) {
+                                attached_count += 1;
+                            }
+                        }
+                        Err(err) => self.toasts.push(err, true),
+                    }
+                }
+            }
+            if attached_count > 0 {
+                self.active_tab = ActiveTab::Chat;
+                self.toasts
+                    .push(format!("Attached {attached_count} file(s)"), false);
+            }
+        }
+    }
+
     pub fn toggle_theme(&mut self, ctx: &egui::Context) {
         self.prefs.theme = match self.prefs.theme {
             ThemeMode::Light => ThemeMode::Dark,
@@ -331,10 +476,22 @@ impl HermesDesktopApp {
         }
     }
 
+    fn record_error(&mut self, msg: String) {
+        let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+        self.error_history.push((ts, msg));
+        if self.error_history.len() > 100 {
+            let excess = self.error_history.len() - 100;
+            self.error_history.drain(0..excess);
+        }
+    }
+
     fn drain_events(&mut self) {
         while let Ok(ev) = self.bridge.ev_rx.try_recv() {
             match ev {
                 BackendEvent::Toast { message, is_error } => {
+                    if is_error {
+                        self.record_error(message.clone());
+                    }
                     self.toasts.push(message, is_error);
                 }
                 BackendEvent::ProfilesLoaded {
@@ -345,12 +502,24 @@ impl HermesDesktopApp {
                     mcp_count,
                     router_enabled,
                 } => {
+                    let switched = self.active_profile != active_profile;
                     self.active_profile = active_profile.clone();
                     self.profiles = profiles;
                     self.active_model = active_model;
                     self.workspace_dir = workspace_dir;
                     self.mcp_count = mcp_count;
                     self.router_enabled = router_enabled;
+                    if switched {
+                        // Clear stale UI buffers from previous profile (DESK-15).
+                        self.opened_file = None;
+                        self.file_editor_buf.clear();
+                        self.selected_skill = None;
+                        self.skill_editor_name.clear();
+                        self.skill_editor_buf.clear();
+                        self.mcp_test_results.clear();
+                        self.last_chat_error = None;
+                        self.is_streaming = false;
+                    }
                     if self.prefs.last_profile != active_profile {
                         self.prefs.last_profile = active_profile;
                         let _ = self.prefs.save(self.root_paths.home());
@@ -364,6 +533,8 @@ impl HermesDesktopApp {
                     messages,
                 } => {
                     self.active_session_id = session_id;
+                    self.is_streaming = false;
+                    self.last_chat_error = None;
                     self.messages = messages
                         .into_iter()
                         .map(|m| ChatMessageUi {
@@ -375,11 +546,19 @@ impl HermesDesktopApp {
                         .collect();
                     self.scroll_chat_to_bottom = true;
                 }
-                BackendEvent::TurnEvent(te) => {
-                    self.apply_turn_event(te);
+                BackendEvent::TurnEvent { session_id, event } => {
+                    if self.active_session_id.is_empty() || session_id == self.active_session_id {
+                        self.apply_turn_event(event);
+                    }
                 }
-                BackendEvent::TurnCompleted => {
-                    self.is_streaming = false;
+                BackendEvent::TurnCompleted { session_id } => {
+                    if self.active_session_id.is_empty() || session_id == self.active_session_id {
+                        self.is_streaming = false;
+                    }
+                    self.send_cmd(UiCommand::RefreshSessions);
+                }
+                BackendEvent::ApprovalsUpdated(approvals) => {
+                    self.pending_approvals = approvals;
                 }
                 BackendEvent::KanbanLoaded(tasks) => {
                     self.kanban_tasks = tasks;
@@ -547,9 +726,26 @@ impl HermesDesktopApp {
             }
             TurnEvent::TurnError(err) => {
                 self.is_streaming = false;
-                self.toasts.push(format!("Agent error: {err}"), true);
+                let msg = format!("Agent error: {err}");
+                self.last_chat_error = Some(msg.clone());
+                self.record_error(msg.clone());
+                self.toasts.push(msg, true);
             }
-            TurnEvent::SubagentUpdate { .. } => {}
+            TurnEvent::SubagentUpdate { id, role, status } => {
+                let msg = self.ensure_streaming_assistant_msg();
+                let label = format!("subagent:{role}");
+                if let Some(pill) = msg.tools.iter_mut().find(|p| p.call_id == id) {
+                    pill.status = status;
+                } else {
+                    msg.tools.push(ToolPillUi {
+                        call_id: id,
+                        name: label,
+                        status,
+                        latency_ms: None,
+                    });
+                }
+                self.scroll_chat_to_bottom = true;
+            }
         }
     }
 
@@ -632,8 +828,89 @@ impl eframe::App for HermesDesktopApp {
             });
 
         self.render_new_profile_modal(ctx);
+        self.render_pending_approval_modal(ctx);
         views::kanban::render_kanban_modals(self, ctx);
         views::files::render_new_file_modal(self, ctx);
+        self.handle_drag_and_drop(ctx);
         self.toasts.render(ctx, &self.palette);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.send_cmd(UiCommand::StopTurn);
+    }
+}
+
+impl HermesDesktopApp {
+    fn render_pending_approval_modal(&mut self, ctx: &egui::Context) {
+        let Some(req) = self.pending_approvals.first().cloned() else {
+            return;
+        };
+        let pal = self.palette;
+        egui::Window::new("Command Approval Required")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .fixed_size(egui::vec2(480.0, 220.0))
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new(format!("Reason: {}", req.reason))
+                        .strong()
+                        .color(pal.warn),
+                );
+                ui.add_space(6.0);
+                egui::Frame::new()
+                    .fill(pal.code_bg)
+                    .stroke(egui::Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(8.0)
+                    .inner_margin(10)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&req.command)
+                                    .monospace()
+                                    .size(12.5)
+                                    .color(pal.text),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    });
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Allow Once").color(pal.accent_text),
+                            )
+                            .fill(pal.accent),
+                        )
+                        .clicked()
+                    {
+                        self.send_cmd(UiCommand::ResolveApproval {
+                            request_id: req.request_id.clone(),
+                            decision: "allow_once".to_string(),
+                        });
+                    }
+                    if ui.button("Allow Session").clicked() {
+                        self.send_cmd(UiCommand::ResolveApproval {
+                            request_id: req.request_id.clone(),
+                            decision: "allow_session".to_string(),
+                        });
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(egui::RichText::new("Deny").color(pal.danger))
+                                .fill(pal.danger_bg),
+                        )
+                        .clicked()
+                    {
+                        self.send_cmd(UiCommand::ResolveApproval {
+                            request_id: req.request_id.clone(),
+                            decision: "deny".to_string(),
+                        });
+                    }
+                });
+            });
     }
 }

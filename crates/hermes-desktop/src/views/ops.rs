@@ -570,7 +570,7 @@ pub fn render_mcp(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                 );
                 ui.add_space(6.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label("Name:");
                     ui.add(TextEdit::singleline(&mut app.mcp_form.name).desired_width(160.0));
                     ui.label("Transport:");
@@ -593,7 +593,7 @@ pub fn render_mcp(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                 });
                 ui.add_space(4.0);
                 if app.mcp_form.transport == "stdio" {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Command:");
                         ui.add(
                             TextEdit::singleline(&mut app.mcp_form.command)
@@ -604,16 +604,16 @@ pub fn render_mcp(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                         ui.add(
                             TextEdit::singleline(&mut app.mcp_form.args)
                                 .hint_text("space-separated args")
-                                .desired_width(260.0),
+                                .desired_width(240.0),
                         );
                     });
                 } else {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("URL:");
                         ui.add(
                             TextEdit::singleline(&mut app.mcp_form.url)
                                 .hint_text("http://127.0.0.1:8080/mcp")
-                                .desired_width(280.0),
+                                .desired_width(260.0),
                         );
                         ui.label("Bearer Token:");
                         ui.add(
@@ -681,9 +681,7 @@ pub fn render_mcp(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                 .color(pal.muted),
                             );
                             if srv.has_bearer_token {
-                                ui.label(
-                                    RichText::new("🔒 token set").size(11.5).color(pal.accent),
-                                );
+                                ui.label(RichText::new("[Token set]").size(11.5).color(pal.accent));
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
@@ -725,28 +723,30 @@ pub fn render_mcp(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(format!(
-                                            "✓ Connected ({} tools):",
+                                            "OK Connected ({} tools):",
                                             tools.len()
                                         ))
                                         .size(12.0)
+                                        .strong()
                                         .color(pal.accent),
                                     );
                                     for t in tools.iter().take(16) {
-                                        Frame::new()
+                                        ui.add(
+                                            Button::new(
+                                                RichText::new(t).size(11.0).color(pal.accent),
+                                            )
                                             .fill(pal.accent_soft)
+                                            .stroke(Stroke::NONE)
                                             .corner_radius(6.0)
-                                            .inner_margin(Margin::symmetric(6, 2))
-                                            .show(ui, |ui| {
-                                                ui.label(
-                                                    RichText::new(t).size(11.0).color(pal.accent),
-                                                );
-                                            });
+                                            .wrap_mode(egui::TextWrapMode::Extend)
+                                            .sense(egui::Sense::hover()),
+                                        );
                                     }
                                 });
                             } else {
                                 ui.label(
                                     RichText::new(format!(
-                                        "✗ Test failed: {}",
+                                        "ERR Test failed: {}",
                                         err.as_deref().unwrap_or("unknown error")
                                     ))
                                     .size(12.0)
@@ -789,6 +789,53 @@ pub fn render_telemetry(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
     ui.add_space(10.0);
 
     ScrollArea::vertical().id_salt("telemetry_scroll").show(ui, |ui| {
+        if !app.error_history.is_empty() {
+            Frame::new()
+                .fill(pal.danger_bg)
+                .stroke(Stroke::new(1.0_f32, pal.danger))
+                .corner_radius(10.0)
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Error History ({})", app.error_history.len()))
+                                .size(13.5)
+                                .strong()
+                                .color(pal.danger),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("Clear Errors").clicked() {
+                                app.error_history.clear();
+                            }
+                            if ui.small_button("Copy All").clicked() {
+                                let joined = app
+                                    .error_history
+                                    .iter()
+                                    .map(|(ts, m)| format!("[{ts}] {m}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                ui.ctx().copy_text(joined);
+                            }
+                        });
+                    });
+                    ui.add_space(4.0);
+                    for (ts, err) in app.error_history.iter().rev() {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(format!("[{ts}] {err}"))
+                                    .size(12.0)
+                                    .monospace()
+                                    .color(pal.danger),
+                            )
+                            .wrap()
+                            .selectable(true),
+                        );
+                    }
+                });
+            ui.add_space(10.0);
+        }
+
         if app.telemetry_events.is_empty() {
             ui.label(
                 RichText::new("No telemetry events yet. Send a chat message or run a tool to see live traces.")
@@ -894,26 +941,26 @@ pub fn render_settings(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                             .color(pal.text),
                     );
                     ui.add_space(6.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Default Model:");
                         ui.add(
                             TextEdit::singleline(&mut app.settings.model_default)
-                                .desired_width(260.0),
+                                .desired_width(240.0),
                         );
                         ui.label("Provider:");
                         ui.add(
                             TextEdit::singleline(&mut app.settings.model_provider)
-                                .desired_width(160.0),
+                                .desired_width(150.0),
                         );
                     });
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.checkbox(&mut app.settings.semantic_enabled, "Semantic Memory");
                         ui.checkbox(&mut app.settings.os_sandbox_enabled, "OS Process Sandbox");
                         ui.checkbox(&mut app.settings.budget_enabled, "Budget Guard");
                     });
                     ui.add_space(4.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Daily USD:");
                         ui.add(
                             TextEdit::singleline(&mut app.settings.daily_limit).desired_width(80.0),

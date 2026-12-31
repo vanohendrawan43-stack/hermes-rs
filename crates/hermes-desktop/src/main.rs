@@ -32,12 +32,29 @@ fn main() -> eframe::Result {
             return Ok(());
         }
     };
+    // Redirect all `log_stderr(...)` diagnostics to `$HERMES_HOME/logs/desktop.log` so errors
+    // are never lost under Windows `#![windows_subsystem = "windows"]` (DESK-07).
+    hermes_types::redaction::set_log_file_redirect(Some(
+        root_paths.home().join("logs").join("desktop.log"),
+    ));
+
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Hermes Workspace — Native Rust")
+        .with_inner_size([1320.0, 840.0])
+        .with_min_inner_size([960.0, 640.0]);
+    if let Ok(dyn_img) = image::load_from_memory(include_bytes!("../assets/app-icon.png")) {
+        let rgba = dyn_img.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        let icon = egui::IconData {
+            rgba: rgba.into_raw(),
+            width,
+            height,
+        };
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
 
     let native_options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Hermes Workspace — Native Rust")
-            .with_inner_size([1320.0, 840.0])
-            .with_min_inner_size([960.0, 640.0]),
+        viewport,
         ..Default::default()
     };
 

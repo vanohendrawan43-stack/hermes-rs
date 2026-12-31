@@ -9,7 +9,9 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::app::{HermesDesktopApp, NewFileModal};
 use crate::backend::UiCommand;
-use crate::files_core::{FileContentKind, format_size, parse_csv_rows};
+use crate::files_core::{
+    FileContentKind, format_size, parse_csv_rows, path_to_file_uri, strip_windows_verbatim_prefix,
+};
 use crate::markdown::render_markdown;
 
 pub fn render_files(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
@@ -98,7 +100,7 @@ pub fn render_files(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                     .max_height((avail_h - 56.0).max(160.0))
                     .show(ui, |ui| {
                         for entry in &entries {
-                            let icon = if entry.is_dir { "📁" } else { "📄" };
+                            let icon = if entry.is_dir { "[DIR]" } else { "[FILE]" };
                             let label = if entry.is_dir {
                                 format!("{icon} {}/", entry.name)
                             } else {
@@ -368,26 +370,18 @@ pub fn render_new_file_modal(app: &mut HermesDesktopApp, ctx: &egui::Context) {
     }
 }
 
-fn path_to_file_uri(path: &Path) -> String {
-    let norm = path.to_string_lossy().replace('\\', "/");
-    if norm.starts_with('/') {
-        format!("file://{norm}")
-    } else {
-        format!("file:///{norm}")
-    }
-}
-
 fn open_externally(path: &Path) {
+    let clean = strip_windows_verbatim_prefix(path);
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(path).spawn();
+        let _ = std::process::Command::new("explorer").arg(&clean).spawn();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(path).spawn();
+        let _ = std::process::Command::new("open").arg(&clean).spawn();
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+        let _ = std::process::Command::new("xdg-open").arg(&clean).spawn();
     }
 }

@@ -153,19 +153,20 @@ pub fn render_kanban(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                                 if !task.labels.is_empty() {
                                                     ui.horizontal_wrapped(|ui| {
                                                         for lbl in &task.labels {
-                                                            Frame::new()
+                                                            ui.add(
+                                                                Button::new(
+                                                                    RichText::new(lbl)
+                                                                        .size(10.5)
+                                                                        .color(pal.accent),
+                                                                )
                                                                 .fill(pal.accent_soft)
+                                                                .stroke(Stroke::NONE)
                                                                 .corner_radius(6.0)
-                                                                .inner_margin(Margin::symmetric(
-                                                                    5, 1,
-                                                                ))
-                                                                .show(ui, |ui| {
-                                                                    ui.label(
-                                                                        RichText::new(lbl)
-                                                                            .size(10.5)
-                                                                            .color(pal.accent),
-                                                                    );
-                                                                });
+                                                                .wrap_mode(
+                                                                    egui::TextWrapMode::Extend,
+                                                                )
+                                                                .sense(egui::Sense::hover()),
+                                                            );
                                                         }
                                                     });
                                                 }
@@ -221,7 +222,13 @@ pub fn render_kanban(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                     });
 
                     if let Some(dragged_id) = dropped_payload {
-                        pending_move = Some(((*dragged_id).clone(), (*status_key).to_string()));
+                        let already_here = app
+                            .kanban_tasks
+                            .iter()
+                            .any(|t| t.id == *dragged_id && t.status == *status_key);
+                        if !already_here {
+                            pending_move = Some(((*dragged_id).clone(), (*status_key).to_string()));
+                        }
                     }
                     ui.add_space(10.0);
                 }
