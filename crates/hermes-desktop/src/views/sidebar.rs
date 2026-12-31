@@ -45,7 +45,7 @@ pub fn render_sidebar(app: &mut HermesDesktopApp, ctx: &egui::Context) {
                     let status_col = if app.is_streaming {
                         pal.warn
                     } else {
-                        pal.accent
+                        pal.accent_fg
                     };
                     ui.horizontal(|ui| {
                         let (dot_rect, _) =
@@ -148,7 +148,7 @@ pub fn render_sidebar(app: &mut HermesDesktopApp, ctx: &egui::Context) {
                                 } else {
                                     egui::Color32::TRANSPARENT
                                 };
-                                let text_col = if is_active { pal.accent } else { pal.text };
+                                let text_col = if is_active { pal.accent_fg } else { pal.text };
                                 if ui
                                     .add_sized(
                                         [ui.available_width() - 26.0, 24.0],
@@ -258,7 +258,7 @@ fn nav_button(app: &mut HermesDesktopApp, ui: &mut egui::Ui, tab: ActiveTab, lab
     } else {
         egui::Color32::TRANSPARENT
     };
-    let text_col = if active { pal.accent } else { pal.text };
+    let text_col = if active { pal.accent_fg } else { pal.text };
     let text = if active {
         RichText::new(label).size(13.0).strong().color(text_col)
     } else {

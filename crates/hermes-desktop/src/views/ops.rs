@@ -681,7 +681,9 @@ pub fn render_mcp(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                 .color(pal.muted),
                             );
                             if srv.has_bearer_token {
-                                ui.label(RichText::new("[Token set]").size(11.5).color(pal.accent));
+                                ui.label(
+                                    RichText::new("[Token set]").size(11.5).color(pal.accent_fg),
+                                );
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if ui
@@ -728,12 +730,12 @@ pub fn render_mcp(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                         ))
                                         .size(12.0)
                                         .strong()
-                                        .color(pal.accent),
+                                        .color(pal.accent_fg),
                                     );
                                     for t in tools.iter().take(16) {
                                         ui.add(
                                             Button::new(
-                                                RichText::new(t).size(11.0).color(pal.accent),
+                                                RichText::new(t).size(11.0).color(pal.accent_fg),
                                             )
                                             .fill(pal.accent_soft)
                                             .stroke(Stroke::NONE)

@@ -143,6 +143,8 @@ pub struct HermesDesktopApp {
     pub messages: Vec<ChatMessageUi>,
     pub chat_input: String,
     pub composer_had_focus: bool,
+    pub prev_ctrl_v_down: bool,
+    pub last_clipboard_paste_at: Option<std::time::Instant>,
     pub last_chat_error: Option<String>,
     pub error_history: Vec<(String, String)>,
     pub pending_attachments: Vec<PendingChatAttachment>,
@@ -245,6 +247,8 @@ impl HermesDesktopApp {
             messages: Vec::new(),
             chat_input: String::new(),
             composer_had_focus: false,
+            prev_ctrl_v_down: false,
+            last_clipboard_paste_at: None,
             last_chat_error: None,
             error_history: Vec::new(),
             pending_attachments: Vec::new(),
@@ -355,6 +359,43 @@ impl HermesDesktopApp {
             is_image,
         });
         true
+    }
+
+    pub fn try_paste_clipboard_attachment(&mut self, notify_if_empty: bool) {
+        self.last_clipboard_paste_at = Some(std::time::Instant::now());
+        match crate::clipboard::paste_clipboard_attachment(&self.tmp_attachments_dir()) {
+            Ok(crate::clipboard::ClipboardPasteResult::Image {
+                path,
+                width,
+                height,
+            }) => {
+                if self.attach_path(path) {
+                    self.toasts.push(
+                        format!("Pasted image from clipboard ({width}x{height})"),
+                        false,
+                    );
+                }
+            }
+            Ok(crate::clipboard::ClipboardPasteResult::Files(paths)) => {
+                let mut count = 0usize;
+                for p in paths {
+                    if self.attach_path(p) {
+                        count += 1;
+                    }
+                }
+                if count > 0 {
+                    self.toasts
+                        .push(format!("Pasted {count} file(s) from clipboard"), false);
+                }
+            }
+            Ok(crate::clipboard::ClipboardPasteResult::None) => {
+                if notify_if_empty {
+                    self.toasts
+                        .push("Clipboard does not contain an image or file.", false);
+                }
+            }
+            Err(err) => self.toasts.push(err, true),
+        }
     }
 
     fn handle_drag_and_drop(&mut self, ctx: &egui::Context) {

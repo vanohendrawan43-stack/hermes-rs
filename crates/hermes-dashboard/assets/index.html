@@ -1883,7 +1883,7 @@
                 badge.textContent = payload.name + ' (' + (payload.latency_ms || 0) + 'ms)';
               }
             } else if (currentEvent === 'done') {
-              if (!accText && payload.final_text) {
+              if (payload.final_text && payload.final_text.trim()) {
                 accText = payload.final_text;
                 asst.body.innerHTML = renderMarkdown(accText);
               }

@@ -9,7 +9,7 @@ use egui::{
 
 use crate::app::{ChatMessageUi, HermesDesktopApp};
 use crate::backend::UiCommand;
-use crate::clipboard::paste_clipboard_image_to_file;
+use crate::clipboard::{is_ctrl_down_windows, is_ctrl_v_down_windows};
 use crate::files_core::path_to_file_uri;
 use crate::markdown::render_markdown;
 
@@ -24,18 +24,45 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
     let panel_w = ui.available_width().max(320.0);
     ui.set_max_width(panel_w);
 
-    // Handle Ctrl+V clipboard image paste (Win+Shift+S / Copy Image).
-    // If clipboard contains plain text (Ok(None)), normal TextEdit paste proceeds untouched.
-    if ui.input(|i| i.modifiers.command && i.key_pressed(Key::V)) {
-        match paste_clipboard_image_to_file(&app.tmp_attachments_dir()) {
-            Ok(Some((path, w, h))) => {
-                if app.attach_path(path) {
-                    app.toasts
-                        .push(format!("Pasted image from clipboard ({w}x{h})"), false);
-                }
-            }
-            Ok(None) => {}
-            Err(err) => app.toasts.push(err, true),
+    // 3-path Ctrl+V clipboard image/file paste detection (bypasses egui-winit 0.31 swallowing
+    // Key::V press when the clipboard contains an image instead of text).
+    let win_focused = ui.input(|i| i.focused);
+    let curr_ctrl_v_down = if win_focused {
+        is_ctrl_v_down_windows()
+    } else {
+        false
+    };
+    let rising_edge_win32 = win_focused && !app.prev_ctrl_v_down && curr_ctrl_v_down;
+    app.prev_ctrl_v_down = curr_ctrl_v_down;
+
+    if win_focused {
+        let (had_text_paste, key_press_paste, key_release_paste) = ui.input(|i| {
+            let had_text = i
+                .events
+                .iter()
+                .any(|e| matches!(e, egui::Event::Paste(s) if !s.is_empty()));
+            let press = i.modifiers.command && i.key_pressed(Key::V);
+            let release = i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::Key {
+                        key: Key::V,
+                        pressed: false,
+                        modifiers,
+                        ..
+                    } if modifiers.command || is_ctrl_down_windows()
+                )
+            });
+            (had_text, press, release)
+        });
+        let cooldown_ok = app
+            .last_clipboard_paste_at
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_millis(300));
+        if !had_text_paste
+            && cooldown_ok
+            && (rising_edge_win32 || key_press_paste || key_release_paste)
+        {
+            app.try_paste_clipboard_attachment(false);
         }
     }
 
@@ -109,9 +136,11 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                     );
                     ui.add_space(6.0);
                     ui.label(
-                        RichText::new("Pure Rust native GPU assistant — in-process tools, memory, Kanban, and skills.")
-                            .size(13.5)
-                            .color(pal.muted),
+                        RichText::new(
+                            "Your personal AI workspace — local tools, memory, Kanban, and skills.",
+                        )
+                        .size(13.5)
+                        .color(pal.muted),
                     );
                     ui.add_space(20.0);
                     for prompt in STARTER_PROMPTS {
@@ -169,7 +198,7 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                     RichText::new("Hermes")
                                         .size(11.5)
                                         .strong()
-                                        .color(pal.accent),
+                                        .color(pal.accent_fg),
                                 );
 
                                 if !msg.reasoning.trim().is_empty() {
@@ -209,7 +238,7 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                                 let (bg, fg) = match pill.status.as_str() {
                                                     "running" => (pal.warn_bg, pal.warn),
                                                     "err" => (pal.danger_bg, pal.danger),
-                                                    _ => (pal.accent_soft, pal.accent),
+                                                    _ => (pal.accent_soft, pal.accent_fg),
                                                 };
                                                 let text = match pill.latency_ms {
                                                     Some(ms) => {
@@ -283,9 +312,7 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                     render_markdown(ui, &msg.content, &pal);
                                 } else if app.is_streaming && idx + 1 == app.messages.len() {
                                     ui.label(
-                                        RichText::new("Thinking...")
-                                            .italics()
-                                            .color(pal.muted),
+                                        RichText::new("Thinking...").italics().color(pal.muted),
                                     );
                                 }
                             });
@@ -415,6 +442,13 @@ pub fn render_chat(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                     for path in paths {
                         app.attach_path(path);
                     }
+                }
+                if ui
+                    .button("Paste Image")
+                    .on_hover_text("Paste screenshot or copied image/file from clipboard (Ctrl+V)")
+                    .clicked()
+                {
+                    app.try_paste_clipboard_attachment(true);
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     if app.is_streaming {

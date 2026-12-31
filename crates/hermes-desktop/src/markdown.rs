@@ -364,7 +364,7 @@ pub fn compute_table_column_widths(
 #[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
 pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePalette) {
     use egui::text::LayoutJob;
-    use egui::{Color32, FontFamily, FontId, Frame, Label, Margin, RichText, Stroke, TextFormat};
+    use egui::{FontFamily, FontId, Frame, Label, Margin, RichText, Stroke, TextFormat};
 
     let blocks = parse_markdown(raw);
     let build_job_sized = |spans: &[InlineSpan], wrap_width: f32, font_size: f32| -> LayoutJob {
@@ -415,7 +415,7 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                         0.0,
                         TextFormat {
                             font_id: FontId::new(code_size, FontFamily::Monospace),
-                            color: pal.accent,
+                            color: pal.accent_fg,
                             background: pal.code_bg,
                             ..Default::default()
                         },
@@ -454,7 +454,7 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                 let item_w = (ui.available_width() - 24.0).max(120.0);
                 for item in items {
                     ui.horizontal_top(|ui| {
-                        ui.label(RichText::new("•").color(pal.accent).strong());
+                        ui.label(RichText::new("•").color(pal.accent_fg).strong());
                         let job = build_job(item, item_w);
                         ui.add(Label::new(job).wrap().selectable(true));
                     });
@@ -467,7 +467,7 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                     ui.horizontal_top(|ui| {
                         ui.label(
                             RichText::new(format!("{}.", n + 1))
-                                .color(pal.accent)
+                                .color(pal.accent_fg)
                                 .strong(),
                         );
                         let job = build_job(item, item_w);
@@ -536,13 +536,15 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                                             ui.vertical(|ui| {
                                                 ui.set_min_width(col_w);
                                                 ui.set_max_width(col_w);
-                                                ui.add(
-                                                    Label::new(
-                                                        RichText::new(h).strong().color(pal.text),
-                                                    )
-                                                    .wrap()
-                                                    .selectable(true),
-                                                );
+                                                let h_spans: Vec<InlineSpan> = parse_inline(h)
+                                                    .into_iter()
+                                                    .map(|sp| match sp {
+                                                        InlineSpan::Plain(s) => InlineSpan::Bold(s),
+                                                        other => other,
+                                                    })
+                                                    .collect();
+                                                let job = build_job_sized(&h_spans, col_w, 13.5);
+                                                ui.add(Label::new(job).wrap().selectable(true));
                                             });
                                         }
                                         ui.end_row();
@@ -553,17 +555,10 @@ pub fn render_markdown(ui: &mut egui::Ui, raw: &str, pal: &crate::theme::ThemePa
                                                 ui.vertical(|ui| {
                                                     ui.set_min_width(col_w);
                                                     ui.set_max_width(col_w);
-                                                    ui.add(
-                                                        Label::new(RichText::new(cell).color(
-                                                            Color32::from_rgb(
-                                                                pal.text.r(),
-                                                                pal.text.g(),
-                                                                pal.text.b(),
-                                                            ),
-                                                        ))
-                                                        .wrap()
-                                                        .selectable(true),
-                                                    );
+                                                    let c_spans = parse_inline(cell);
+                                                    let job =
+                                                        build_job_sized(&c_spans, col_w, 13.5);
+                                                    ui.add(Label::new(job).wrap().selectable(true));
                                                 });
                                             }
                                             ui.end_row();

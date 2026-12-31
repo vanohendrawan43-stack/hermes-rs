@@ -430,3 +430,49 @@ fn test_clipboard_rgba_to_png_attachment_roundtrip() {
     assert_eq!(decoded.dimensions(), (w, h));
     assert_eq!(decoded.get_pixel(0, 0).0, [0x2F, 0x6B, 0x56, 0xFF]);
 }
+
+#[cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
+#[test]
+fn test_theme_palettes_use_solid_alpha_255_and_table_cells_parse_inline_markdown() {
+    use hermes_desktop::theme::ThemePalette;
+
+    for mode in [ThemeMode::Light, ThemeMode::Dark] {
+        let p = ThemePalette::for_mode(mode);
+        let colors = [
+            p.bg,
+            p.sidebar_bg,
+            p.card,
+            p.surface2,
+            p.border,
+            p.text,
+            p.muted,
+            p.accent,
+            p.accent_fg,
+            p.accent_soft,
+            p.accent_text,
+            p.user_bubble,
+            p.code_bg,
+            p.warn,
+            p.warn_bg,
+            p.danger,
+            p.danger_bg,
+        ];
+        for c in colors {
+            assert_eq!(
+                c.a(),
+                255,
+                "theme {mode:?} color {c:?} must be solid (alpha 255, no premultiplied-alpha bug)"
+            );
+        }
+    }
+
+    let table_md = "| Status | Catatan |\n| --- | --- |\n| **wajib render di Chrome** | Error `statusCode 10221` |\n";
+    let blocks = parse_markdown(table_md);
+    let MarkdownBlock::Table { rows, .. } = &blocks[0] else {
+        panic!("expected MarkdownBlock::Table");
+    };
+    let cell0 = parse_inline(&rows[0][0]);
+    let cell1 = parse_inline(&rows[0][1]);
+    assert!(cell0.contains(&InlineSpan::Bold("wajib render di Chrome".to_string())));
+    assert!(cell1.contains(&InlineSpan::Code("statusCode 10221".to_string())));
+}

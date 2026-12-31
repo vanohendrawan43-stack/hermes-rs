@@ -157,7 +157,7 @@ pub fn render_kanban(app: &mut HermesDesktopApp, ui: &mut egui::Ui) {
                                                                 Button::new(
                                                                     RichText::new(lbl)
                                                                         .size(10.5)
-                                                                        .color(pal.accent),
+                                                                        .color(pal.accent_fg),
                                                                 )
                                                                 .fill(pal.accent_soft)
                                                                 .stroke(Stroke::NONE)
@@ -497,6 +497,6 @@ fn priority_colors(
     match priority {
         "urgent" | "high" => (pal.danger_bg, pal.danger),
         "medium" => (pal.warn_bg, pal.warn),
-        _ => (pal.accent_soft, pal.accent),
+        _ => (pal.accent_soft, pal.accent_fg),
     }
 }

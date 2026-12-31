@@ -39,7 +39,7 @@ fn main() -> eframe::Result {
     ));
 
     let mut viewport = egui::ViewportBuilder::default()
-        .with_title("Hermes Workspace — Native Rust")
+        .with_title("Hermes Workspace")
         .with_inner_size([1320.0, 840.0])
         .with_min_inner_size([960.0, 640.0]);
     if let Ok(dyn_img) = image::load_from_memory(include_bytes!("../assets/app-icon.png")) {
@@ -59,7 +59,7 @@ fn main() -> eframe::Result {
     };
 
     eframe::run_native(
-        "Hermes Workspace — Native Rust",
+        "Hermes Workspace",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(hermes_desktop::app::HermesDesktopApp::new(
