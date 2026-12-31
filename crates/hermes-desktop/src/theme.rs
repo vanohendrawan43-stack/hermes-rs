@@ -1,0 +1,120 @@
+//! Warm Light Porcelain & Warm Dark Espresso `egui::Visuals` theme engine.
+
+#![cfg(any(target_os = "windows", target_os = "macos", feature = "linux-gui"))]
+
+use egui::{Color32, CornerRadius, Stroke, Style, Visuals};
+
+use crate::prefs::ThemeMode;
+
+#[derive(Debug, Clone, Copy)]
+pub struct ThemePalette {
+    pub bg: Color32,
+    pub sidebar_bg: Color32,
+    pub card: Color32,
+    pub surface2: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub muted: Color32,
+    pub accent: Color32,
+    pub accent_soft: Color32,
+    pub accent_text: Color32,
+    pub user_bubble: Color32,
+    pub code_bg: Color32,
+    pub warn: Color32,
+    pub warn_bg: Color32,
+    pub danger: Color32,
+    pub danger_bg: Color32,
+}
+
+impl ThemePalette {
+    pub fn for_mode(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => Self {
+                bg: Color32::from_rgb(0xF6, 0xF3, 0xEE),
+                sidebar_bg: Color32::from_rgb(0xF2, 0xEE, 0xE7),
+                card: Color32::from_rgb(0xFA, 0xF8, 0xF4),
+                surface2: Color32::from_rgb(0xEF, 0xEC, 0xE6),
+                border: Color32::from_rgba_premultiplied(28, 25, 23, 28),
+                text: Color32::from_rgb(0x1C, 0x19, 0x17),
+                muted: Color32::from_rgb(0x78, 0x71, 0x6C),
+                accent: Color32::from_rgb(0x2F, 0x6B, 0x56),
+                accent_soft: Color32::from_rgba_premultiplied(47, 107, 86, 28),
+                accent_text: Color32::WHITE,
+                user_bubble: Color32::from_rgb(0xED, 0xE8, 0xDF),
+                code_bg: Color32::from_rgb(0xF0, 0xEC, 0xE4),
+                warn: Color32::from_rgb(0xB4, 0x53, 0x09),
+                warn_bg: Color32::from_rgb(0xFE, 0xF3, 0xC7),
+                danger: Color32::from_rgb(0xB9, 0x1C, 0x1C),
+                danger_bg: Color32::from_rgb(0xFE, 0xE2, 0xE2),
+            },
+            ThemeMode::Dark => Self {
+                bg: Color32::from_rgb(0x16, 0x14, 0x12),
+                sidebar_bg: Color32::from_rgb(0x1B, 0x18, 0x16),
+                card: Color32::from_rgb(0x1F, 0x1C, 0x19),
+                surface2: Color32::from_rgb(0x28, 0x24, 0x20),
+                border: Color32::from_rgba_premultiplied(255, 248, 240, 26),
+                text: Color32::from_rgb(0xF5, 0xF2, 0xEB),
+                muted: Color32::from_rgb(0xA8, 0xA0, 0x95),
+                accent: Color32::from_rgb(0x79, 0xB4, 0x9C),
+                accent_soft: Color32::from_rgba_premultiplied(121, 180, 156, 36),
+                accent_text: Color32::from_rgb(0x10, 0x20, 0x1A),
+                user_bubble: Color32::from_rgb(0x2A, 0x25, 0x21),
+                code_bg: Color32::from_rgb(0x1A, 0x17, 0x15),
+                warn: Color32::from_rgb(0xFB, 0xBF, 0x24),
+                warn_bg: Color32::from_rgba_premultiplied(251, 191, 36, 36),
+                danger: Color32::from_rgb(0xF8, 0x71, 0x71),
+                danger_bg: Color32::from_rgba_premultiplied(248, 113, 113, 36),
+            },
+        }
+    }
+}
+
+pub fn apply_theme(ctx: &egui::Context, mode: ThemeMode) -> ThemePalette {
+    let pal = ThemePalette::for_mode(mode);
+    let mut visuals = match mode {
+        ThemeMode::Light => Visuals::light(),
+        ThemeMode::Dark => Visuals::dark(),
+    };
+    visuals.panel_fill = pal.bg;
+    visuals.window_fill = pal.card;
+    visuals.extreme_bg_color = pal.card;
+    visuals.faint_bg_color = pal.surface2;
+    visuals.code_bg_color = pal.code_bg;
+    visuals.override_text_color = Some(pal.text);
+    visuals.selection.bg_fill = pal.accent_soft;
+    visuals.selection.stroke = Stroke::new(1.0_f32, pal.accent);
+    visuals.window_corner_radius = CornerRadius::same(14);
+    visuals.menu_corner_radius = CornerRadius::same(12);
+    visuals.window_stroke = Stroke::new(1.0_f32, pal.border);
+
+    let r = CornerRadius::same(10);
+    visuals.widgets.noninteractive.bg_fill = pal.card;
+    visuals.widgets.noninteractive.weak_bg_fill = pal.surface2;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, pal.border);
+    visuals.widgets.noninteractive.corner_radius = r;
+
+    visuals.widgets.inactive.bg_fill = pal.surface2;
+    visuals.widgets.inactive.weak_bg_fill = pal.surface2;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, pal.border);
+    visuals.widgets.inactive.corner_radius = r;
+
+    visuals.widgets.hovered.bg_fill = pal.accent_soft;
+    visuals.widgets.hovered.weak_bg_fill = pal.accent_soft;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
+    visuals.widgets.hovered.corner_radius = r;
+
+    visuals.widgets.active.bg_fill = pal.accent;
+    visuals.widgets.active.weak_bg_fill = pal.accent;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0_f32, pal.accent);
+    visuals.widgets.active.corner_radius = r;
+
+    let mut style = Style {
+        visuals,
+        ..Default::default()
+    };
+    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+    style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    style.spacing.window_margin = egui::Margin::same(14);
+    ctx.set_style(style);
+    pal
+}

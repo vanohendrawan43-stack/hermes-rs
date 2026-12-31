@@ -55,7 +55,7 @@ jobs:
         shell: pwsh
         run: |
           $zip = "dist/hermes-rs-${{ steps.meta.outputs.tag }}-x86_64-pc-windows-msvc.zip"
-          Compress-Archive -Path target/release/hermes.exe, target/release/hermes-acp.exe, target/release/hermes-batch.exe, target/release/hermes-compress.exe -DestinationPath $zip -Force
+          Compress-Archive -Path target/release/hermes.exe, target/release/hermes-acp.exe, target/release/hermes-batch.exe, target/release/hermes-compress.exe, target/release/hermes-desktop.exe -DestinationPath $zip -Force
 
       - name: Build Inno Setup .exe installer
         shell: pwsh
